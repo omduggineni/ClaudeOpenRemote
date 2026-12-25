@@ -41,6 +41,7 @@ export function route(method, pathname, q) {
   const get = method === 'GET', post = method === 'POST', G = (k) => q.get(k);
   const call = (op, params = {}, isPost = false) => ({ kind: 'call', op, params, post: isPost });
   if (get && pathname === '/api/info') return call('info');
+  if (get && pathname === '/api/devices') return call('devices');
   if (get && pathname === '/api/sessions') return call('sessions');
   let m = pathname.match(/^\/api\/sessions\/([^/]+)$/);
   if (get && m) return call('session', { id: m[1], limit: G('limit'), before: G('before') });
@@ -190,11 +191,13 @@ export function createPeer(ws, { handler = null, onpong = null } = {}) {
 
 // ------------------------------------------------------------------ a client connection that stays up
 // Used by the PWA (requester) and the device (responder: pass `handler`). Reconnects with backoff; requests made while the socket is
-// down wait for it (up to `waitMs`). A rejected credential (close code 4401) stops reconnecting and calls onAuthFail.
+// down wait for it (up to `waitMs`). A rejected credential (close code 4401) stops reconnecting and calls onAuthFail. Close code 4000
+// means another connection with the same credential took this one's place: reconnecting would only take it back, and two live
+// processes with one token would then replace each other forever, so that is final too (onReplaced).
 export function connect({ url, token, handler = null, insecure = false, WebSocketImpl = globalThis.WebSocket, wsOptions, reconnect = true,
-  pingMs = 25000, waitMs = 10000, onStatus = () => {}, onAuthFail = () => {} }) {
+  pingMs = 25000, waitMs = 10000, onStatus = () => {}, onAuthFail = () => {}, onReplaced = () => {} }) {
   assertSecure(url, insecure);
-  let ws = null, peer = null, status = 'connecting', stopped = false, authFailed = false, backoff = 500, lastPong = Date.now(), timers = new Set();
+  let ws = null, peer = null, status = 'connecting', stopped = false, authFailed = false, replaced = false, backoff = 500, lastPong = Date.now(), timers = new Set();
   const waiters = [];
   const setStatus = (s) => { if (s !== status) { status = s; onStatus(s); } };
   const later = (fn, ms) => { const t = setTimeout(() => { timers.delete(t); fn(); }, ms); timers.add(t); t.unref?.(); return t; };
@@ -225,9 +228,10 @@ export function connect({ url, token, handler = null, insecure = false, WebSocke
   function afterClose(ev) {
     ws = null; peer = null;
     if (ev?.code === 4401) { authFailed = true; setStatus('unauthorized'); for (const w of waiters.splice(0)) w.reject(new Error('Unauthorized')); onAuthFail(); return; }
+    if (ev?.code === 4000) { replaced = true; setStatus('replaced'); for (const w of waiters.splice(0)) w.reject(new Error('replaced by a newer connection')); onReplaced(); return; }
     setStatus('closed'); retry();
   }
-  function retry() { if (stopped || authFailed || !reconnect) { for (const w of waiters.splice(0)) w.reject(new Error('disconnected')); return; } later(open, backoff); backoff = Math.min(backoff * 2, 10000); }
+  function retry() { if (stopped || authFailed || replaced || !reconnect) { for (const w of waiters.splice(0)) w.reject(new Error('disconnected')); return; } later(open, backoff); backoff = Math.min(backoff * 2, 10000); }
 
   const ping = setInterval(() => { // keepalive + dead-connection detection (phones sleep, networks change)
     if (!peer) return;
@@ -239,6 +243,7 @@ export function connect({ url, token, handler = null, insecure = false, WebSocke
   const ready = () => {
     if (peer) return Promise.resolve();
     if (authFailed) return Promise.reject(new Error('Unauthorized'));
+    if (replaced) return Promise.reject(new Error('replaced by a newer connection'));
     return new Promise((resolve, reject) => { const w = { resolve, reject }; waiters.push(w); later(() => { const i = waiters.indexOf(w); if (i >= 0) { waiters.splice(i, 1); reject(new Error('disconnected')); } }, waitMs); });
   };
   const remote = {
@@ -251,7 +256,7 @@ export function connect({ url, token, handler = null, insecure = false, WebSocke
     remote, ready, get status() { return status; },
     // coming back to the app: if the socket is silently dead, find out now instead of at the next request
     check(ms = 3000) { if (!peer) return; const t0 = Date.now(), w = ws; try { w.send('{"t":"ping"}'); } catch {} later(() => { if (ws === w && peer && lastPong < t0) dead(); }, ms); },
-    reconnectNow() { if (!peer && !stopped && !authFailed) { for (const t of timers) clearTimeout(t); timers.clear(); backoff = 500; open(); } },
+    reconnectNow() { if (!peer && !stopped && !authFailed && !replaced) { for (const t of timers) clearTimeout(t); timers.clear(); backoff = 500; open(); } },
     close() { stopped = true; clearInterval(ping); for (const t of timers) clearTimeout(t); try { ws?.close(1000); } catch {} for (const w of waiters.splice(0)) w.reject(new Error('closed')); },
   };
 }

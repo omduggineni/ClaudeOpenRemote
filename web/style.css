@@ -188,3 +188,7 @@ h1{font-size:34px;margin:12px 0 30px}
 .snote{font-size:13px;color:var(--sec);margin-bottom:14px}.snote code{font-size:12px}.sbox .acts{display:flex;gap:8px}.sbox .acts button{padding:10px 18px;border-radius:20px;background:var(--pill)}
 .sbox .acts .allow{background:#fff;color:#000}.sbox .acts .allow:disabled{opacity:.4}.sbox .acts .deny,.srow2 .deny{color:var(--red)}
 .srow2{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--stroke)}.srow2 button{background:var(--pill);border-radius:16px;padding:6px 12px}
+
+/* device (computer) picker */
+.devdot{width:9px;height:9px;border-radius:50%;background:#888;flex:none}.devdot.on{background:var(--green)}
+.chat-head b small.devtag{display:block;font-weight:400;font-size:12px;color:var(--sec);line-height:1.1}

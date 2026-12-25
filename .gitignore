@@ -1,5 +1,6 @@
 # secrets / per-machine state: never commit
 bridge/token.txt
+bridge/devices.json
 runs/
 logs/
 # build products

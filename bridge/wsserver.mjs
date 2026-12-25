@@ -12,16 +12,19 @@ const safeEq = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.
 // liveness: ping every 30 s, drop a connection that did not answer the previous ping (phone asleep, network gone)
 setInterval(() => { for (const ws of wss.clients) { if (ws.isAlive === false) { ws.terminate(); continue; } ws.isAlive = false; try { ws.ping(); } catch {} } }, 30_000).unref();
 
-// -> Promise<ws | null>: an authenticated WebSocket, or null (the connection has been refused / closed with 4401)
-export function acceptWs(req, socket, head, { tokens }) {
+// -> Promise<ws | null>: an authenticated WebSocket (`ws.who` = the identity authenticate() gave), or null (refused / closed with 4401)
+// `tokens`: the credentials that are accepted (users). `authenticate(given)` instead maps a credential to an identity (devices): the
+// result is the second value of the promise, and null means refused.
+export function acceptWs(req, socket, head, { tokens = [], authenticate = null }) {
   const given = tokenFromProtocols(req.headers['sec-websocket-protocol']);
-  const ok = given !== null && tokens.some((t) => t && safeEq(given, t));
+  const who = given === null ? null : authenticate ? authenticate(given) : tokens.some((t) => t && safeEq(given, t)) ? true : null;
+  const ok = who !== null;
   return new Promise((resolve) => {
     try {
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.binaryType = 'arraybuffer'; ws.isAlive = true; ws.on('pong', () => (ws.isAlive = true)); ws.on('message', () => (ws.isAlive = true));
         if (!ok) { ws.close(4401, 'unauthorized'); return resolve(null); }
-        ws.send('{"t":"hello"}'); // tells the client the credential was accepted (until then it must not treat the socket as usable)
+        ws.who = who; ws.send('{"t":"hello"}'); // tells the client the credential was accepted (until then it must not treat the socket as usable)
         resolve(ws);
       });
     } catch { try { socket.destroy(); } catch {} resolve(null); }

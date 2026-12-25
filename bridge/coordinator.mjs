@@ -1,18 +1,23 @@
 // Coordinator core of the Claude Remote bridge: the network side. Serves the PWA, checks the caller (Tailscale peer + credential) and
 // maps requests onto device operations. It never touches the `claude` CLI, transcripts, runs or secrets itself: all of that goes
 // through the device interface (see device.mjs), which is either this process's own device core (standalone) or a device on another
-// computer that dialled in over a WebSocket (see device-link.mjs).
+// computer that dialled in over a WebSocket (see devices.mjs, the registry of devices). With several devices connected, a request names
+// the one it is for: `device` in the params of a WebSocket request, `?device=` or an `X-CR-Device` header over HTTP, `d=` in a signed
+// file link. Naming none means the default device (CR_DEFAULT_DEVICE, else the longest-connected), so single-device clients and old
+// links keep working. The coordinator keeps no run -> device mapping: the client always says which device a run lives on.
 //
 // Front ends, all onto the same device interface:
 //   WebSocket  /ws      the PWA: one multiplexed socket (web/rpc.mjs protocol); the way the PWA talks
-//   WebSocket  /device  a remote device dialling in (only when a deviceLink is given)
+//   WebSocket  /device  a remote device dialling in (only with a device registry that takes connections)
 //   HTTP       /api/*   JSON + SSE: kept for the iOS app and tools; each route maps to the same op via route()
 //   HTTP       /api/file  signed attachment links (an <img>/<video> tag cannot load from a socket), + the static PWA files
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { route, createPeer } from '../web/rpc.mjs';
+import os from 'node:os';
 import { acceptWs } from './wsserver.mjs';
+import { singleDevice } from './devices.mjs';
 
 const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const readBody = (req) => new Promise((r) => { let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => r(b ? JSON.parse(b) : {})); });
@@ -45,7 +50,9 @@ function sseSink(res) {
   };
 }
 
-export function createCoordinator({ device, token, webDir, loopbackOk = false, deviceLink = null, allowedHosts = [] }) {
+// `devices`: a registry (devices.mjs) of devices that dial in; or `device`: one in-process device (standalone).
+export function createCoordinator({ device = null, devices = null, token, webDir, loopbackOk = false, allowedHosts = [] }) {
+  const reg = devices || singleDevice(device, os.hostname().replace(/\.local$/, ''));
   const peerAllowed = makePeerCheck(loopbackOk);
   let wsClients = 0;
 
@@ -57,22 +64,32 @@ export function createCoordinator({ device, token, webDir, loopbackOk = false, d
     fs.createReadStream(file).pipe(res);
   }
 
+  // Which device a request is for. `devices` is answered here (it is about the coordinator's devices, not any one of them).
+  const listDevices = () => ({ status: 200, body: { devices: reg.list(), default: reg.defaultId } });
+  const named = (v) => (typeof v === 'string' && v ? v : undefined);
+  // WebSocket requests carry `device` inside their params; it is removed before the request goes on to the device.
+  const split = (params) => { if (!params || typeof params !== 'object' || !('device' in params)) return [undefined, params]; const { device: d, ...rest } = params; return [named(d), rest]; };
+  // Links in an attachments reply get `&d=<device>` when the request named a device, so /api/file knows whose key signed them.
+  const tagLinks = (r, id) => { if (id && r.status === 200 && Array.isArray(r.body)) for (const it of r.body) if (typeof it?.url === 'string') it.url += `&d=${encodeURIComponent(id)}`; return r; };
+  const callOn = async (id, op, params, opts) => (op === 'devices' ? listDevices() : tagLinks(await reg.resolve(id).call(op, params, opts), op === 'attachments' ? id : undefined));
+  const streamOn = (id, op, params, sink) => reg.resolve(id).stream(op, params, sink);
+
   // Write a device reply { status, body } as JSON.
   const reply = (res, r) => json(res, r.status, r.body);
 
   // Event streams: the device writes to an SSE sink; if it answers with an error instead, that is sent as JSON.
-  async function stream(res, op, params) {
+  async function stream(res, id, op, params) {
     const sink = sseSink(res);
     let sub = null, gone = false;
     res.on('close', () => { gone = true; sink.stop(); sub?.close(); }); // disconnect NEVER stops the run
-    const r = await device.stream(op, params, sink);
+    const r = await streamOn(id, op, params, sink);
     if (r.close) { sub = r; if (gone) r.close(); } else reply(res, r);
   }
 
   // Signed attachment links need no bearer token (so <img>/<video> work); the device verifies the signature.
   async function serveFile(req, res, url) {
     const q = url.searchParams;
-    const r = await device.file({ method: req.method, p: q.get('p') || '', exp: q.get('exp') || '', sig: q.get('sig') || '', download: q.get('download') === '1', range: req.headers.range });
+    const r = await reg.resolve(named(q.get('d'))).file({ method: req.method, p: q.get('p') || '', exp: q.get('exp') || '', sig: q.get('sig') || '', download: q.get('download') === '1', range: req.headers.range });
     if (r.body !== undefined) return reply(res, r);
     res.writeHead(r.status, r.headers);
     if (!r.stream) return res.end();
@@ -90,13 +107,14 @@ export function createCoordinator({ device, token, webDir, loopbackOk = false, d
       const r = route(req.method, url.pathname, url.searchParams);
       if (!r) return json(res, 404, { error: 'not found' });
       const params = r.post ? await readBody(req) : r.params; // (the body of /api/secret holds a secret value: never logged)
-      if (r.kind === 'stream') return await stream(res, r.op, params);
+      const id = named(url.searchParams.get('device')) ?? named(req.headers['x-cr-device']);
+      if (r.kind === 'stream') return await stream(res, id, r.op, params);
       if (r.op === 'btw') {
         const ac = new AbortController();
         res.on('close', () => { if (!res.writableEnded) ac.abort(); }); // client went away: stop the side question
-        return reply(res, await device.call(r.op, params, { signal: ac.signal }));
+        return reply(res, await callOn(id, r.op, params, { signal: ac.signal }));
       }
-      return reply(res, await device.call(r.op, params));
+      return reply(res, await callOn(id, r.op, params));
     } catch (e) { json(res, 500, { error: String(e) }); }
   }
 
@@ -115,12 +133,14 @@ export function createCoordinator({ device, token, webDir, loopbackOk = false, d
       if (wsClients >= MAX_CLIENTS) return refuse(503, 'Service Unavailable');
       const ws = await acceptWs(req, socket, head, { tokens: [token] }); if (!ws) return;
       wsClients++; ws.on('close', () => wsClients--);
-      createPeer(ws, { handler: { call: (...a) => device.call(...a), stream: (...a) => device.stream(...a) } }); // no `file`: links stay HTTP
+      createPeer(ws, { handler: { // no `file`: links stay HTTP
+        call: (op, params, opts) => { const [id, p] = split(params); return callOn(id, op, p, opts); },
+        stream: (op, params, sink) => { const [id, p] = split(params); return streamOn(id, op, p, sink); } } });
       return;
     }
-    if (url.pathname === '/device' && deviceLink) {
-      const ws = await acceptWs(req, socket, head, { tokens: [deviceLink.token] }); if (!ws) return;
-      deviceLink.attach(createPeer(ws, {}));
+    if (url.pathname === '/device' && reg.authenticate) {
+      const ws = await acceptWs(req, socket, head, { authenticate: reg.authenticate }); if (!ws) return;
+      reg.attach(ws.who, createPeer(ws, {}), url.searchParams.get('name') || '');
       return;
     }
     refuse(404, 'Not Found');

@@ -4,13 +4,14 @@ const LS = localStorage;
 const S = {
   token: LS.token || '', model: LS.model || 'sonnet', effort: LS.effort || 'medium', perm: LS.perm || 'acceptEdits', folder: LS.folder || '',
   info: null, sessions: [], online: false, query: '', searching: false,
+  dev: LS.dev || '', devices: [], // the computer (device) whose sessions the home screen shows; '' = whatever the coordinator's default is
   chat: null, // {sessionId, cwd, msgs:[], running, reqId, error, pending:[]}
   voice: { on: false, listening: false },
 };
 const MODELS = { sonnet: 'Sonnet 5.5', opus: 'Opus 5.5', haiku: 'Haiku 5.5' };
 const EFFORTS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
 const PERMS = { acceptEdits: 'Accept edits', auto: 'Auto', plan: 'Plan mode', default: 'Ask for everything', bypassPermissions: 'Bypass all (dangerous)' };
-const save = (k, v) => { S[k] = v; LS[k] = v; };
+const save = (k, v) => { S[k] = v; LS[k] = v; if (k === 'folder' && S.dev) LS['folder:' + S.dev] = v; };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const base = (p) => (p || '').split('/').filter(Boolean).pop() || '/';
 const opts = (o, cur) => Object.entries(o).map(([k, v]) => `<option value="${esc(k)}" ${k === cur ? 'selected' : ''}>${esc(v)}</option>`).join('');
@@ -29,15 +30,38 @@ async function rpc() {
   }
   return RPC;
 }
-async function api(path, body) { // same call shape as the old fetch-based helper; returns the reply body
+// Several computers can be connected to the coordinator; a request names the one it is for (`device` in its params). Anything a chat does
+// must name the chat's own device (c.dev), NOT the one currently selected on the home screen: a run keeps streaming (and re-attaching)
+// in the background after you have switched computers. `dev` defaults to the home screen's device.
+async function api(path, body, dev = S.dev) { // same call shape as the old fetch-based helper; returns the reply body
   const m = await rpcMod, u = new URL(path, location.href), r = m.route(body ? 'POST' : 'GET', u.pathname, u.searchParams);
   if (!r || r.kind !== 'call') throw new Error('unknown endpoint ' + path);
-  return (await (await rpc()).remote.call(r.op, r.post ? body : r.params)).body;
+  const params = r.post ? body : r.params;
+  const res = await (await rpc()).remote.call(r.op, dev ? { ...params, device: dev } : params);
+  if (res.status === 503 || /^unknown device/.test(res.body?.error || '')) throw new Error(res.body?.error || 'unavailable'); // e.g. "device offline: beta" (not a body to parse as data)
+  return res.body;
+}
+// The device list. The saved choice survives while that device still exists; otherwise the coordinator's default (or the first one).
+async function refreshDevices() {
+  try {
+    const r = await api('/api/devices', undefined, ''); S.devices = r.devices || []; // (a coordinator without device support answers 404: no list, nothing to name)
+    if (S.devices.length && !S.devices.some((d) => d.id === S.dev)) { const d = S.devices.find((x) => x.id === r.default) || S.devices.find((x) => x.connected) || S.devices[0]; selectDevice(d.id); }
+  } catch {} // (link down: keep what we have)
+}
+const devName = (id) => { const d = S.devices.find((x) => x.id === id); return d ? d.name : ''; };
+// Switch the computer shown on the home screen (its folders, sessions and remembered folder are its own).
+function selectDevice(id) {
+  if (id === S.dev && S.info) return;
+  S.dev = id; if (id) LS.dev = id; else delete LS.dev;
+  S.info = null; S.sessions = []; S.online = false; S.cmdsFor = null; S.cmds = null;
+  S.folder = (id && LS['folder:' + id]) || (!id && LS.folder) || '';
 }
 async function refresh() {
-  try { const [i, s] = await Promise.all([api('/api/info'), api('/api/sessions')]); S.info = i; S.sessions = s; S.online = true;
+  await refreshDevices();
+  const dev = S.dev;
+  try { const [i, s] = await Promise.all([api('/api/info'), api('/api/sessions')]); if (dev !== S.dev) return; S.info = i; S.sessions = s; S.online = true; // (the user may have switched computers meanwhile)
     if (!S.folder || !i.folders.includes(S.folder)) save('folder', i.folders[0] || ''); }
-  catch { S.online = false; }
+  catch { if (dev === S.dev) S.online = false; }
   if (!S.chat && S.token) renderHome();
 }
 
@@ -122,27 +146,28 @@ async function copyText(s) {
 }
 
 // ---------- attachments ([[attachment:/path|caption]] in assistant text)
-const ATT = new Map(); // "cwd\0path" -> info | 'loading'  (info = {name,size,kind,url} or {missing:true})
+const ATT = new Map(); // "device\0cwd\0path" -> info | 'loading'  (info = {name,size,kind,url} or {missing:true}); the same path is a different file on another computer
+const attKey = (dev, cwd, p) => (dev || '') + '\0' + cwd + '\0' + p;
 const ATT_ICON = { video: '🎬', audio: '🎵', pdf: '📄', text: '📝', file: '📎', image: '🖼' };
 const fmtSize = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(2) + ' GB';
 function attHTML(p, cap) {
-  const cwd = S.chat?.cwd || '', i = ATT.get(cwd + '\0' + p), label = esc(cap || (i && i.name) || base(p));
+  const cwd = S.chat?.cwd || '', key = attKey(S.chat?.dev, cwd, p), i = ATT.get(key), label = esc(cap || (i && i.name) || base(p));
   const data = `data-p="${esc(p)}"`;
   if (!i || i === 'loading') return `<div class="att" ${data}><span class="ai">⏳</span><span class="an">${label}</span></div>`;
   if (i.missing) return `<div class="att missing" ${data}><span class="ai">⚠️</span><span class="an">${label}<small>File not found: ${esc(p)}</small></span></div>`;
   const dl = `<a class="adl" href="${esc(i.url)}&download=1" download="${esc(i.name)}" aria-label="Download">⬇</a>`;
-  const open = `data-open="${esc(cwd + '\0' + p)}"`;
+  const open = `data-open="${esc(key)}"`;
   if (i.kind === 'image') return `<div class="att img" ${data}><img src="${esc(i.url)}" alt="${label}" loading="lazy" ${open}><div class="arow"><span class="an">${label}<small>${fmtSize(i.size)}</small></span>${dl}</div></div>`;
   return `<div class="att" ${data}><button class="abtn" ${open}><span class="ai">${ATT_ICON[i.kind] || '📎'}</span><span class="an">${label}<small>${esc(i.name)} · ${fmtSize(i.size)}</small></span></button>${dl}</div>`;
 }
 // Resolve any attachment markers not yet known, then re-render once.
-function resolveAttachments(msgs, cwd) {
+function resolveAttachments(msgs, cwd, dev) {
   const need = new Set();
-  for (const m of msgs) if (m.r === 'a' && m.t) for (const x of m.t.matchAll(/^[ \t]*\[\[attachment:([^\]|\n]+?)(?:\|[^\]\n]*)?\]\][ \t]*$/gm)) { const p = x[1].trim(); if (!ATT.has(cwd + '\0' + p)) need.add(p); }
+  for (const m of msgs) if (m.r === 'a' && m.t) for (const x of m.t.matchAll(/^[ \t]*\[\[attachment:([^\]|\n]+?)(?:\|[^\]\n]*)?\]\][ \t]*$/gm)) { const p = x[1].trim(); if (!ATT.has(attKey(dev, cwd, p))) need.add(p); }
   if (!need.size) return;
-  for (const p of need) ATT.set(cwd + '\0' + p, 'loading');
-  api('/api/attachments', { paths: [...need], cwd }).then((items) => { for (const it of items) ATT.set(cwd + '\0' + it.path, it); })
-    .catch(() => { for (const p of need) ATT.delete(cwd + '\0' + p); }).then(() => { if (S.chat && S.chat.cwd === cwd) renderChat(true); });
+  for (const p of need) ATT.set(attKey(dev, cwd, p), 'loading');
+  api('/api/attachments', { paths: [...need], cwd }, dev).then((items) => { for (const it of items) ATT.set(attKey(dev, cwd, it.path), it); })
+    .catch(() => { for (const p of need) ATT.delete(attKey(dev, cwd, p)); }).then(() => { if (S.chat && S.chat.cwd === cwd && S.chat.dev === dev) renderChat(true); });
 }
 function openViewer(key) {
   const i = ATT.get(key); if (!i || i === 'loading' || i.missing) return;
@@ -172,6 +197,8 @@ function renderSetup() {
   };
 }
 
+const devOn = (id) => !!S.devices.find((d) => d.id === id)?.connected;
+const deviceOptions = () => S.devices.map((d) => `<option value="${esc(d.id)}" ${d.id === S.dev ? 'selected' : ''}>${esc(d.name)}${d.connected ? '' : ' (offline)'}</option>`).join('');
 const folderOptions = () => (S.info?.folders || []).map((f) => `<option value="${esc(f)}" ${f === S.folder ? 'selected' : ''}>${esc(base(f))}</option>`).join('');
 function composerHTML(id, placeholder, showPills) {
   const folders = S.info?.folders || [];
@@ -179,6 +206,7 @@ function composerHTML(id, placeholder, showPills) {
     <div class="vstatus" id="vstatus">${voiceStatus()}</div>
     <div class="slashbar" id="slashbar" hidden></div>
     ${showPills ? `<div class="pills">
+      ${S.devices.length > 1 ? `<label class="pill"><i class="devdot ${devOn(S.dev) ? 'on' : ''}"></i><select id="device" aria-label="Computer">${deviceOptions()}</select></label>` : ''}
       <label class="pill">📁 <select id="folder">${folderOptions()}</select></label></div>` : ''}
     <div class="box"><div class="thumbs" id="thumbs"></div><textarea id="${id}" rows="1" placeholder="${placeholder}"></textarea>
       <div class="row">
@@ -248,6 +276,7 @@ function wireComposer(id, onSend) {
   document.getElementById('send').onclick = () => (id === 'reply' && S.chat?.running && !/^\/(btw|model|effort)\b/i.test(ta.value.trim()) ? stopChat() : go());
   document.getElementById('opts').onclick = openOptions;
   const f = document.getElementById('folder'); if (f) f.onchange = (e) => save('folder', e.target.value);
+  const dv = document.getElementById('device'); if (dv) dv.onchange = (e) => { selectDevice(e.target.value); buildHome(); refresh(); };
   document.getElementById('mic').onclick = () => dictate(ta, grow);
   document.getElementById('voice').onclick = () => toggleVoice(onSend);
   S.voice.fill = (t) => { ta.value = t; grow(); };
@@ -281,14 +310,14 @@ function routeSend(t, onSend) {
 async function btw(c, question) {
   const b = { r: 'b', q: question, a: null, loading: true }; c.msgs.push(b); renderChat();
   try {
-    const r = await api('/api/btw', { question, sessionId: c.sessionId, cwd: c.cwd, model: S.model });
+    const r = await api('/api/btw', { question, sessionId: c.sessionId, cwd: c.cwd, model: S.model }, c.dev);
     b.a = r.answer; b.err = r.isError;
   } catch (e) { b.a = e.message; b.err = true; }
   b.loading = false; if (S.chat === c) renderChat(true);
 }
 async function loadCommands() {
-  const key = S.chat?.cwd || S.folder; if (S.cmdsFor === key) return false; S.cmdsFor = key;
-  try { S.cmds = await api('/api/commands?cwd=' + encodeURIComponent(key || '')); return true; } catch { S.cmdsFor = null; return false; }
+  const dev = S.chat ? S.chat.dev : S.dev, key = (dev || '') + '\0' + (S.chat?.cwd || S.folder); if (S.cmdsFor === key) return false; S.cmdsFor = key;
+  try { S.cmds = await api('/api/commands?cwd=' + encodeURIComponent(S.chat?.cwd || S.folder || ''), undefined, dev); return true; } catch { S.cmdsFor = null; return false; }
 }
 function updateSlash(ta, grow) {
   const bar = document.getElementById('slashbar'); if (!bar) return;
@@ -302,7 +331,7 @@ function updateSlash(ta, grow) {
   bar.onclick = (e) => { const b = e.target.closest('button'); if (b) { ta.value = '/' + b.dataset.c + ' '; grow(); bar.hidden = true; ta.focus(); } };
 }
 
-const sessLabel = () => `Sessions${S.info?.name ? ` (${esc(S.info.name)})` : ''}${S.online ? '' : ' · offline'}`;
+const sessLabel = () => { const n = (S.devices.length > 1 && devName(S.dev)) || S.info?.name; return `Sessions${n ? ` (${esc(n)})` : ''}${S.online ? '' : ' · offline'}`; };
 function sessionsHTML() {
   const list = S.sessions.filter((s) => !S.query || s.title.toLowerCase().includes(S.query.toLowerCase()));
   return list.map((s) => `<button class="sess ${s.running ? 'live' : ''}" data-id="${esc(s.id)}" data-cwd="${esc(s.cwd || '')}"><b>${s.running ? `<i class="live-dot ${s.waiting ? 'wait' : ''}"></i>` : ''}${esc(s.title)}</b><small>${s.running ? `<span class="live-tag ${s.waiting ? 'wait' : ''}">${s.waiting ? 'Needs approval' : 'Running'}</span> · ` : ''}${esc(base(s.cwd))} · ${new Date(s.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</small></button>`).join('') || '<div class="label">No sessions yet</div>';
@@ -317,6 +346,9 @@ function updateHome() {
   document.querySelectorAll('.pills .dot').forEach((d) => d.classList.toggle('on', S.online));
   // the composer is built before /api/info arrives; fill in the folder list once it has
   const fs = document.getElementById('folder'), opts = folderOptions(); if (fs && fs.innerHTML !== opts) fs.innerHTML = opts;
+  const dv = document.getElementById('device'), dopts = deviceOptions();
+  if (!!dv !== S.devices.length > 1) return buildHome(); // the second computer just connected / the only other one was removed
+  if (dv) { if (dv.innerHTML !== dopts) dv.innerHTML = dopts; dv.previousElementSibling?.classList.toggle('on', devOn(S.dev)); }
 }
 function buildHome() {
   const draft = document.getElementById('prompt')?.value || '';
@@ -341,14 +373,14 @@ const PAGE = 60;
 const toMsg = (m) => m.role === 'user' ? { r: 'u', t: m.text, nimg: m.images } : m.role === 'assistant' ? { r: 'a', t: m.text } : m.role === 'compact' ? { r: 'c', t: m.text }
   : { r: 't', id: m.id, name: m.name, t: m.input, res: m.result, err: m.isError, kids: m.kids?.map((k) => ({ id: k.id, name: k.name, t: k.input, res: k.result, err: k.isError })) };
 async function loadTranscript(c) {
-  const t = await api(`/api/sessions/${c.sessionId}?limit=${PAGE}`); if (t.cwd) c.cwd = t.cwd;
+  const t = await api(`/api/sessions/${c.sessionId}?limit=${PAGE}`, undefined, c.dev); if (t.cwd) c.cwd = t.cwd;
   c.msgs = t.items.map(toMsg); c.histStart = t.start;
 }
 async function loadOlder() {
   const c = S.chat; if (!c?.histStart || c.loadingOlder) return;
   c.loadingOlder = true; const ob = document.getElementById('older'); if (ob) ob.textContent = 'Loading earlier messages…';
   try {
-    const t = await api(`/api/sessions/${c.sessionId}?limit=${PAGE}&before=${c.histStart}`);
+    const t = await api(`/api/sessions/${c.sessionId}?limit=${PAGE}&before=${c.histStart}`, undefined, c.dev);
     if (S.chat !== c) return;
     const m = document.getElementById('msgs'), fromBottom = m.scrollHeight - m.scrollTop;
     c.msgs.unshift(...t.items.map(toMsg)); c.histStart = t.start;
@@ -371,13 +403,14 @@ function setToolResult(c, parent, id, res, err) {
 }
 
 async function openChat(sessionId, cwd, initial) {
-  const c = (S.chat = { sessionId, cwd, msgs: [], running: false, pending: [], questions: [], error: null, lastSeq: 0, reqId: null });
+  if (!S.dev && !S.devices.length) await refreshDevices(); // pin the chat to a computer now: its calls must not follow a default that can change
+  const c = (S.chat = { dev: S.dev, sessionId, cwd, msgs: [], running: false, pending: [], questions: [], error: null, lastSeq: 0, reqId: null });
   renderChat();
   if (sessionId) {
     try {
       await loadTranscript(c);
       // a run may still be going on the Mac (e.g. started earlier, screen was locked): re-attach to it
-      const run = (await api('/api/runs')).find((r) => r.sessionId === sessionId);
+      const run = (await api('/api/runs', undefined, c.dev)).find((r) => r.sessionId === sessionId);
       if (run && S.chat === c && !c.running) { c.reqId = run.chatId; c.lastSeq = run.seq; c.attached = true; c.newBlock = true; renderChat(true); return streamRun(attachOpener(c)); }
     } catch (e) { c.error = e.message; }
     renderChat(true);
@@ -405,9 +438,10 @@ function msgsHTML() {
 
 // Build the chat screen once; afterwards only the message list is updated so the input box keeps its text, focus and keyboard.
 function renderChat(keepScroll) { return document.getElementById('msgs') ? updateMsgs(keepScroll) : buildChat(); }
+const chatTitleHTML = (c) => esc(base(c.cwd)) + (S.devices.length > 1 && devName(c.dev) ? `<small class="devtag">${esc(devName(c.dev))}</small>` : '');
 function buildChat() {
   const c = S.chat;
-  $app.innerHTML = `<div class="screen"><div class="chat-head"><button class="circle sm" id="back" aria-label="Back">‹</button><b>${esc(base(c.cwd))}</b>${S.info?.secrets ? '<button class="circle sm" id="keys" aria-label="Session secrets" title="Session secrets">🔑</button>' : '<span class="sm-sp"></span>'}</div>
+  $app.innerHTML = `<div class="screen"><div class="chat-head"><button class="circle sm" id="back" aria-label="Back">‹</button><b>${chatTitleHTML(c)}</b>${S.info?.secrets ? '<button class="circle sm" id="keys" aria-label="Session secrets" title="Session secrets">🔑</button>' : '<span class="sm-sp"></span>'}</div>
     <div class="msgs" id="msgs"></div>${composerHTML('reply', 'Reply', false)}</div>`;
   const m = document.getElementById('msgs');
   m.addEventListener('scroll', () => { if (m.scrollTop < 400 && S.chat?.histStart && !S.chat.histErr) loadOlder(); }, { passive: true });
@@ -429,12 +463,12 @@ function updateMsgs(keepScroll) {
   const ob = document.getElementById('older'); if (ob) ob.onclick = () => { c.histErr = false; loadOlder(); };
   if (c.histStart && !c.histErr && !c.loadingOlder && m.scrollTop < 400) setTimeout(loadOlder); // first page doesn't fill the screen
   m.querySelectorAll('[data-open]').forEach((b) => (b.onclick = () => openViewer(b.dataset.open)));
-  resolveAttachments(c.msgs, c.cwd);
+  resolveAttachments(c.msgs, c.cwd, c.dev);
   m.querySelectorAll('.bx').forEach((b) => (b.onclick = () => { c.msgs.splice(Number(b.dataset.x), 1); renderChat(true); }));
   m.querySelectorAll('.perm:not(.qcard) button').forEach((b) => (b.onclick = () => answerPerm(b.closest('.perm').dataset.rid, b.dataset.a === '1', b.dataset.r === '1')));
   const send = document.getElementById('send'); const want = c.running ? 'stop' : 'up';
   if (send.dataset.icon !== want) { send.innerHTML = c.running ? ICON.stop : ICON.up; send.dataset.icon = want; }
-  const t = document.querySelector('.chat-head b'); if (t) t.textContent = base(c.cwd);
+  const t = document.querySelector('.chat-head b'); if (t) t.innerHTML = chatTitleHTML(c);
 }
 
 // ---------- AskUserQuestion: option cards (single/multi select, "Other" free text)
@@ -475,7 +509,7 @@ function wireQuestions(root) {
 }
 async function answerQuestion(requestId, answers) {
   const c = S.chat; c.questions = c.questions.filter((x) => x.requestId !== requestId); renderChat(true);
-  await api('/api/answer', { chatId: c.reqId, requestId, answers, dismiss: !answers });
+  await api('/api/answer', { chatId: c.reqId, requestId, answers, dismiss: !answers }, c.dev);
 }
 
 // ---------- secrets: Claude asks for a password / API key. The value goes straight from this input to the bridge (HTTPS over
@@ -497,18 +531,18 @@ function showSecretDialog(c, e) {
   const inp = d.querySelector('.sval'), save = d.querySelector('[type=submit]');
   inp.oninput = () => (save.disabled = !inp.value);
   d.querySelector('.sshow').onclick = () => (inp.type = inp.type === 'password' ? 'text' : 'password');
-  const send = async (body) => { closeSecretDialog(e.requestId); try { await api('/api/secret', { chatId: c.reqId, requestId: e.requestId, ...body }); } catch {} };
+  const send = async (body) => { closeSecretDialog(e.requestId); try { await api('/api/secret', { chatId: c.reqId, requestId: e.requestId, ...body }, c.dev); } catch {} };
   d.querySelector('form').onsubmit = (ev) => { ev.preventDefault(); if (!inp.value) return; const value = inp.value, persist = d.querySelector('.spersist').checked; inp.value = ''; send({ value, persist }); };
   d.querySelector('[data-no]').onclick = () => send({ cancel: true });
   setTimeout(() => inp.focus(), 50);
 }
 async function showSecretList(c) {
   if (!c.sessionId) return alert('No secrets yet: Claude will ask when it needs one.');
-  const list = await api('/api/secrets?sessionId=' + encodeURIComponent(c.sessionId)).catch(() => []);
+  const list = await api('/api/secrets?sessionId=' + encodeURIComponent(c.sessionId), undefined, c.dev).catch(() => []);
   const d = document.createElement('div'); d.className = 'sdlg';
   const draw = () => { d.innerHTML = `<div class="sbox"><h3>🔑 Session secrets</h3>${list.length ? list.map((x, i) => `<div class="srow2"><div><code>$${esc(x.name)}</code><small>${esc(x.desc || '')}${x.persist ? '' : ' · memory only'}</small></div><button data-del="${i}" class="deny">Forget</button></div>`).join('') : '<div class="sdesc">None saved for this session. Claude asks when it needs one.</div>'}<div class="snote">Values are never shown. They are injected into Claude's shell commands and scrubbed from all output.</div><div class="acts"><button data-close>Close</button></div></div>`;
     d.querySelector('[data-close]').onclick = () => d.remove();
-    d.querySelectorAll('[data-del]').forEach((b) => (b.onclick = async () => { const x = list[+b.dataset.del]; await api('/api/secrets/delete', { sessionId: c.sessionId, name: x.name }); list.splice(+b.dataset.del, 1); draw(); })); };
+    d.querySelectorAll('[data-del]').forEach((b) => (b.onclick = async () => { const x = list[+b.dataset.del]; await api('/api/secrets/delete', { sessionId: c.sessionId, name: x.name }, c.dev); list.splice(+b.dataset.del, 1); draw(); })); };
   draw(); document.body.appendChild(d);
 }
 
@@ -516,16 +550,16 @@ async function showSecretList(c) {
 // The run lives on the Mac and keeps going if this page is suspended/closed. We re-attach and replay missed events.
 // An opener starts a stream and resolves to { status, json() } (refused: 409 / 404 ...) or { status: 200, events } (async iterable of events).
 // Aborting the signal unsubscribes; a dropped socket just ends `events`, and streamRun re-attaches from the last seq it saw.
-const streamOpener = (op, params) => async (signal) => {
+const streamOpener = (op, params, dev) => async (signal) => {
   const client = await rpc(), q = []; let ended = false, wake = null;
   const sink = { open() {}, write(e) { q.push(e); wake?.(); }, end() { ended = true; wake?.(); } };
-  const r = await client.remote.stream(op, params, sink);
+  const r = await client.remote.stream(op, dev ? { ...params, device: dev } : params, sink);
   if (!r.close) return { status: r.status, json: async () => r.body };
   const stop = () => { r.close(); ended = true; wake?.(); };
   if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
   return { status: 200, events: (async function* () { for (;;) { while (q.length) yield q.shift(); if (ended) return; await new Promise((res) => (wake = res)); } })() };
 };
-const attachOpener = (c) => streamOpener('events', { id: c.reqId, after: c.lastSeq });
+const attachOpener = (c) => streamOpener('events', { id: c.reqId, after: c.lastSeq }, c.dev);
 const newId = () => { const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -534,8 +568,8 @@ async function sendChat(prompt) {
   const images = S.images; S.images = []; renderThumbs();
   // client-chosen run id: if the POST response is lost, retrying with the same id re-attaches instead of starting a second run
   const id = newId();
-  c.msgs.push({ r: 'u', t: prompt, imgs: images.map((i) => i.url) }); c.error = null; c.lastSeq = 0; c.reqId = id; c.gotEvent = false; c.attached = false;
-  await streamRun(streamOpener('chat', { id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: S.model, effort: S.effort, permissionMode: S.perm, caps: ['question', 'secret'] }));
+  c.msgs.push({ r: 'u', t: prompt, imgs: images.map((i) => i.url) }); c.error = null; c.lastSeq = 0; c.reqId = id; c.gotEvent = false; c.attached = false; c.offlineTries = 0;
+  await streamRun(streamOpener('chat', { id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: S.model, effort: S.effort, permissionMode: S.perm, caps: ['question', 'secret'] }, c.dev));
 }
 
 async function streamRun(open) {
@@ -552,6 +586,10 @@ async function streamRun(open) {
         open = attachOpener(c); continue;
       }
       if (r.status === 404) { c.error = c.sawDone ? c.error : 'Run is no longer available on the Mac.'; break; }
+      if (r.status === 503 && !c.gotEvent && !c.attached) { // starting a run while its computer is away: wait for it (a coordinator restart is over in seconds), then give up
+        if (++c.offlineTries > 25) { c.error = (await r.json().catch(() => ({}))).error || 'The computer is not connected.'; break; }
+        c.status = `Waiting for ${devName(c.dev) || 'the computer'}…`; show(c, true);
+      }
       spoken += await consume(r, c);
       if (c.sawDone || c.stopped) break;      // finished normally
     } catch (e) {
@@ -576,13 +614,13 @@ async function consume(r, c) {
   for await (const e of r.events || []) spoken += onEvent(e, c); // (no events: refused with some other status; the loop in streamRun retries)
   return spoken;
 }
-const refreshQuiet = () => api('/api/sessions').then((s) => (S.sessions = s)).catch(() => {});
+const refreshQuiet = () => { const dev = S.dev; return api('/api/sessions').then((s) => { if (dev === S.dev) S.sessions = s; }).catch(() => {}); };
 
 function onEvent(e, c) {
   let text = '';
   if (e.seq && e.kind !== 'permission' && e.kind !== 'question' && e.kind !== 'secret') { if (e.seq <= c.lastSeq) return ''; c.lastSeq = e.seq; }
   switch (e.kind) {
-    case 'started': c.reqId = e.requestId; c.gotEvent = true; break;
+    case 'started': c.reqId = e.requestId; c.gotEvent = true; c.status = null; break;
     case 'session': c.sessionId = e.sessionId; break;
     case 'delta': { const l = c.msgs[c.msgs.length - 1]; if (l?.r === 'a' && !c.newBlock) l.t += e.text; else c.msgs.push({ r: 'a', t: e.text }); c.newBlock = false; text = e.text; break; }
     case 'tool_use': addTool(c, e.parent, { id: e.id, name: e.name, t: e.input }); break;
@@ -598,7 +636,7 @@ function onEvent(e, c) {
   }
   show(c, true); return text;
 }
-function stopChat() { const c = S.chat; c.stopped = true; if (c.reqId) api('/api/cancel', { requestId: c.reqId }); c.abort?.abort(); }
+function stopChat() { const c = S.chat; c.stopped = true; if (c.reqId) api('/api/cancel', { requestId: c.reqId }, c.dev); c.abort?.abort(); }
 // coming back to the app: drop a possibly-hung connection so the loop re-attaches immediately
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
@@ -607,7 +645,7 @@ document.addEventListener('visibilitychange', () => {
 });
 async function answerPerm(requestId, allow, remember) {
   const c = S.chat; c.pending = c.pending.filter((p) => p.requestId !== requestId); renderChat(true);
-  await api('/api/permission', { chatId: c.reqId, requestId, allow, remember });
+  await api('/api/permission', { chatId: c.reqId, requestId, allow, remember }, c.dev);
 }
 
 // ---------- voice (Web Speech API; needs HTTPS — see README `tailscale serve`)
