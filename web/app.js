@@ -186,7 +186,16 @@ function render() {
   S.chat ? buildChat() : buildHome();
 }
 
-function renderSetup() {
+async function renderSetup() {
+  $app.innerHTML = `<div class="setup"><h1>Claude Remote</h1></div>`;
+  let cfg = null; try { cfg = await (await fetch('/auth/config')).json(); } catch {}
+  if (S.token) return; // signed in while we were asking
+  if (cfg?.mode === 'oidc') { // this coordinator signs people in with tsidp (a Tailscale account); there is no token to type
+    $app.innerHTML = `<div class="setup"><h1>Claude Remote</h1>
+      <p>Sign in with your Tailscale account to reach your computers.</p>
+      <a class="go" id="go" href="/auth/login">Sign in with Tailscale</a><p id="err"></p></div>`;
+    return;
+  }
   $app.innerHTML = `<div class="setup"><h1>Claude Remote</h1>
     <p>Connected to <b>${esc(location.host)}</b>. Enter the bridge token printed by <code>run-bridge.sh</code> on your Mac.</p>
     <input id="tok" type="password" placeholder="Bridge token" autocapitalize="off" autocorrect="off">
@@ -362,7 +371,7 @@ function buildHome() {
   document.getElementById('refresh').onclick = refresh;
   const srch = document.getElementById('srch'); if (srch) srch.onclick = () => { S.searching = true; buildHome(); document.getElementById('q').focus(); };
   const q = document.getElementById('q'); if (q) q.oninput = (e) => { S.query = e.target.value; document.getElementById('sessions').innerHTML = sessionsHTML(); wireSessions(); };
-  document.getElementById('menu').onclick = () => { if (S.searching) { S.searching = false; S.query = ''; buildHome(); } else if (confirm('Sign out and forget token?')) { delete LS.token; S.token = ''; render(); } };
+  document.getElementById('menu').onclick = () => { if (S.searching) { S.searching = false; S.query = ''; buildHome(); } else if (confirm('Sign out and forget token?')) { fetch('/auth/logout', { method: 'POST', headers: { authorization: `Bearer ${S.token}` } }).catch(() => {}); delete LS.token; S.token = ''; render(); } };
   wireSessions();
   wireComposer('prompt', (t) => openChat(null, S.folder, t));
   if (draft) { const ta = document.getElementById('prompt'); ta.value = draft; ta.dispatchEvent(new Event('input')); }

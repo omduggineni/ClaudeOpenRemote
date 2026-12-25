@@ -56,7 +56,7 @@ h1{font-size:34px;margin:12px 0 30px}
 .err-t{color:var(--red);font-size:14px}.spin{color:var(--sec)}
 .setup{padding:30px 24px;display:flex;flex-direction:column;gap:14px}
 .setup input{background:var(--card);border:1px solid var(--stroke);border-radius:14px;padding:14px;font-size:17px}
-.setup button.go{background:#fff;color:#000;border-radius:14px;padding:14px;font-weight:600}
+.setup button.go,.setup a.go{background:#fff;color:#000;border-radius:14px;padding:14px;font-weight:600;text-align:center;text-decoration:none;font-size:17px}
 .setup p{color:var(--sec);font-size:14px;margin:0}
 .voicebar{display:flex;justify-content:center;gap:10px;color:var(--sec);font-size:14px;padding:4px}
 

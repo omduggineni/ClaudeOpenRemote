@@ -13,11 +13,11 @@ const safeEq = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.
 setInterval(() => { for (const ws of wss.clients) { if (ws.isAlive === false) { ws.terminate(); continue; } ws.isAlive = false; try { ws.ping(); } catch {} } }, 30_000).unref();
 
 // -> Promise<ws | null>: an authenticated WebSocket (`ws.who` = the identity authenticate() gave), or null (refused / closed with 4401)
-// `tokens`: the credentials that are accepted (users). `authenticate(given)` instead maps a credential to an identity (devices): the
-// result is the second value of the promise, and null means refused.
+// `tokens`: the credentials that are accepted (users). `authenticate(given)` instead maps a credential to an identity (devices, or users in
+// OIDC mode): it is `ws.who`, and null / undefined means refused.
 export function acceptWs(req, socket, head, { tokens = [], authenticate = null }) {
   const given = tokenFromProtocols(req.headers['sec-websocket-protocol']);
-  const who = given === null ? null : authenticate ? authenticate(given) : tokens.some((t) => t && safeEq(given, t)) ? true : null;
+  const who = given === null ? null : authenticate ? (authenticate(given) ?? null) : tokens.some((t) => t && safeEq(given, t)) ? true : null;
   const ok = who !== null;
   return new Promise((resolve) => {
     try {
