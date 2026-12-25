@@ -45,7 +45,7 @@ function sseSink(res) {
   };
 }
 
-export function createCoordinator({ device, token, webDir, loopbackOk = false, deviceLink = null }) {
+export function createCoordinator({ device, token, webDir, loopbackOk = false, deviceLink = null, allowedHosts = [] }) {
   const peerAllowed = makePeerCheck(loopbackOk);
   let wsClients = 0;
 
@@ -108,7 +108,10 @@ export function createCoordinator({ device, token, webDir, loopbackOk = false, d
     const url = new URL(req.url, 'http://x');
     if (url.pathname === '/ws') {
       const origin = req.headers.origin;
-      if (origin) { let host = null; try { host = new URL(origin).host; } catch {} if (host !== req.headers.host) return refuse(403, 'Forbidden'); }
+      if (origin) { // a browser page must be same-origin with us (its Host), or be served under one of our own names (a proxy may rewrite Host)
+        let u = null; try { u = new URL(origin); } catch {}
+        if (!u || (u.host !== req.headers.host && !allowedHosts.includes(u.hostname.toLowerCase()))) return refuse(403, 'Forbidden');
+      }
       if (wsClients >= MAX_CLIENTS) return refuse(503, 'Service Unavailable');
       const ws = await acceptWs(req, socket, head, { tokens: [token] }); if (!ws) return;
       wsClients++; ws.on('close', () => wsClients--);

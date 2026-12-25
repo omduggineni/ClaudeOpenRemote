@@ -72,6 +72,18 @@ test('upgrade rejections: credential, origin, path, protocol', async () => {
   const url = new URL(u); assert.ok(!url.search && !url.username, 'the credential is never in the URL');
 });
 
+test('Origin check when a proxy rewrites Host: our own / allowed names pass, strangers do not', async () => {
+  const pr = server('server.mjs', 't-proxy', 7984, fx, { SERVE_LOOPBACK: '1', CR_ALLOWED_HOSTS: 'phone.example.ts.net, Other.Example' }); await pr.start();
+  const u = wsUrl(pr.base).replace('wss:', 'ws:').replace('https:', 'http:'); // (plain here: this server has no TLS; Host is 127.0.0.1:7984, as behind a proxy)
+  const P = authProtocols('test');
+  assert.equal(await probe(u, P, { Origin: 'https://phone.example.ts.net' }), 'hello');
+  assert.equal(await probe(u, P, { Origin: 'https://OTHER.example' }), 'hello', 'case-insensitive, list entries trimmed');
+  assert.equal(await probe(u, P, { Origin: 'https://evil.example' }), 'http:403');
+  assert.equal(await probe(u, P, { Origin: 'https://phone.example.ts.net.evil.example' }), 'http:403', 'no suffix tricks');
+  assert.equal(await probe(u, P, { Origin: 'null' }), 'http:403'); assert.equal(await probe(u, P, { Origin: 'not a url' }), 'http:403');
+  assert.equal(await probe(u, P, { Origin: pr.base }), 'hello', 'same-origin still passes'); await pr.stop();
+});
+
 test('peer rule applies to upgrades too (a non-Tailscale peer gets 403)', async () => {
   const nl = server('server.mjs', 't-noloop', 7983, fx, { SERVE_LOOPBACK: '0' }); await nl.start().catch(() => {});
   assert.equal(await probe(wsUrl(nl.base), authProtocols('test')), 'http:403'); await nl.stop();

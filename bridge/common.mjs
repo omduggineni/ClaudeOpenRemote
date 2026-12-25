@@ -21,6 +21,17 @@ export function tailscaleIP() {
   return null;
 }
 
+// Hostnames a browser may legitimately use to reach this bridge, for the WebSocket Origin check: this node's own tailnet name (the
+// name `tailscale serve` publishes it under) plus anything in CR_ALLOWED_HOSTS (comma separated). The check also always accepts an
+// Origin whose host equals the request's Host header, so this only matters if a proxy rewrites Host.
+export function allowedHosts() {
+  const out = new Set((process.env.CR_ALLOWED_HOSTS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean));
+  for (const bin of ['tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale']) {
+    try { const n = JSON.parse(execFileSync(bin, ['status', '--json'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 })).Self?.DNSName; if (n) { out.add(n.replace(/\.$/, '').toLowerCase()); break; } } catch {}
+  }
+  return [...out];
+}
+
 // TLS: normally terminated by `tailscale serve` in front of the bridge (browsers and devices then speak https/wss to it). Set
 // CR_TLS_CERT + CR_TLS_KEY (PEM files) to terminate TLS in this process instead.
 export function makeServer(handler, onUpgrade) {

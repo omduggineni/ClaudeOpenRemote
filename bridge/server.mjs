@@ -6,7 +6,7 @@
 import path from 'node:path';
 import { createDevice } from './device.mjs';
 import { createCoordinator } from './coordinator.mjs';
-import { loadToken, tailscaleIP, makeServer } from './common.mjs';
+import { loadToken, tailscaleIP, makeServer, allowedHosts } from './common.mjs';
 
 const BRIDGE_DIR = path.dirname(new URL(import.meta.url).pathname);
 const PORT = Number(process.env.PORT || 7878);
@@ -19,7 +19,7 @@ const LOOPBACK_OK = process.env.SERVE_LOOPBACK === '1'; // needed for `tailscale
 
 // The bearer token doubles as the attachment-link signing key, as it always has (links issued before a restart stay valid).
 const device = createDevice({ fileKey: TOKEN });
-const { handler, upgrade } = createCoordinator({ device, token: TOKEN, webDir: path.join(BRIDGE_DIR, '..', 'web'), loopbackOk: LOOPBACK_OK });
+const { handler, upgrade } = createCoordinator({ device, token: TOKEN, webDir: path.join(BRIDGE_DIR, '..', 'web'), loopbackOk: LOOPBACK_OK, allowedHosts: allowedHosts() });
 
 device.start();
 const binds = [...new Set(LOOPBACK_OK ? [HOST, '127.0.0.1'] : [HOST])];
