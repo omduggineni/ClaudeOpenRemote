@@ -53,3 +53,10 @@ re-attaches to every live runner, replays the log (pending approvals included) a
 - Edits to `server.mjs` / `web/` take effect on a bridge restart; edits to `runner.mjs` only affect runs started afterwards.
 - Killing the bridge never stops a run. To stop one, use Stop in the app, or kill its runner (`pgrep -fl runner.mjs`).
 - Finished runs linger ~15 min (runner) / 10 min (bridge) and then clean themselves up.
+
+## Code layout (device / coordinator split)
+`bridge/server.mjs` is the standalone entry point (same behaviour as the old single-file bridge: `run-bridge.sh`, token, Tailscale-IP bind, PWA). It wires two modules together in one process:
+- `bridge/device.mjs` — the *device core*: runs/runners, sessions and transcripts, permission/question/secret prompts, the secrets vault + control socket, attachments and signed-link file serving. No HTTP, no auth.
+- `bridge/coordinator.mjs` — the *coordinator core*: Tailscale peer check, bearer-token auth, the PWA, `/api/*` routing and SSE/JSON/file framing. It only talks to the device through its interface (`call`, `stream`, `file`; see the header of `device.mjs`).
+
+`test/regress.mjs` is a differential test: it runs a reference server (`bridge/server.orig.mjs`, the pre-split single file; override with `REF_SERVER=`) and the current `server.mjs` against a fake `claude` (`test/fake-claude.mjs`) and compares every response. `node test/regress.mjs` must print IDENTICAL.
