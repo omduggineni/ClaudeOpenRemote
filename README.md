@@ -2,6 +2,7 @@
 Claude Code from your phone, over Tailscale only. An iOS SwiftUI app and an installable PWA, both talking to a small bridge on your Mac that drives the `claude` CLI.
 
 ## Run
+First `npm ci` in this directory (one dependency: `ws`; `run-bridge.sh` does it for you if `node_modules` is missing).
 - `./run-bridge.sh` — listens on the Mac's Tailscale IP (:7878) and prints the token (also in bridge/token.txt). Enough for the iOS app.
 - `./run-bridge.sh --https` — also runs `tailscale serve` (tailnet-only HTTPS, removed on exit). Required for the PWA to install and for mic/voice in the browser.
 - bridge/folders.json controls the folder picker.
@@ -60,3 +61,20 @@ re-attaches to every live runner, replays the log (pending approvals included) a
 - `bridge/coordinator.mjs` — the *coordinator core*: Tailscale peer check, bearer-token auth, the PWA, `/api/*` routing and SSE/JSON/file framing. It only talks to the device through its interface (`call`, `stream`, `file`; see the header of `device.mjs`).
 
 `test/regress.mjs` is a differential test: it runs a reference server (`bridge/server.orig.mjs`, the pre-split single file; override with `REF_SERVER=`) and the current `server.mjs` against a fake `claude` (`test/fake-claude.mjs`) and compares every response. `node test/regress.mjs` must print IDENTICAL.
+
+## Transports and modes
+**The PWA talks WebSocket**: one multiplexed socket (`/ws`) for every API call and every chat stream, protocol in `web/rpc.mjs` (frames are listed in its header). It is `wss://` whenever the page is `https://` (the normal case via `tailscale serve`); a page opened over plain `http://` (e.g. the Tailscale IP) can only use `ws://`. The credential travels in the WebSocket subprotocol header (`cr.v1`, `cr.auth.<base64url token>`), never in the URL, and is checked before the connection is used; a wrong one is closed with code 4401. Upgrades need the same Tailscale peer as HTTP, and a browser `Origin` must match the `Host`.
+Still plain HTTP, on purpose: the static PWA files, the WebSocket upgrade itself, and `/api/file` signed attachment links (an `<img>`/`<video>` tag cannot load from a socket). The old `/api/*` JSON + SSE routes are also still served (the iOS app uses them); they map onto the same operations (`route()` in `rpc.mjs`).
+
+**Three ways to run it** (same code, different wiring):
+- `server.mjs` (what `run-bridge.sh` starts): *standalone*. Device core and coordinator in one process, talking by plain function calls (no socket between them).
+- `coordinator-main.mjs`: the network side only (PWA, HTTP/WebSocket API, user auth). It loads no device code and keeps no run state. Needs `CR_DEVICE_TOKEN` (>= 16 chars, different from the user token). Devices connect to `/device`; with none connected the API answers 503. One device at a time for now (a newer connection replaces the older one).
+- `device-main.mjs`: the part on each computer. No UI, no listener: it dials `CR_COORDINATOR=wss://<coordinator>/device` with `CR_DEVICE_TOKEN`, answers the coordinator's requests with the same protocol (files travel as binary frames with credit-based flow control), and reconnects with backoff. Runs keep going when the link drops; streams end and the PWA re-attaches from its last `seq`. `CR_CA_FILE` trusts an extra CA (private / self-signed coordinator certificate).
+
+**wss is the default everywhere.** A plain `ws://` URL is refused by the client code unless explicitly allowed (`CR_INSECURE_WS=1` for the device; the PWA only uses `ws://` when its own page is `http://`). TLS is normally terminated by `tailscale serve` in front of the bridge; set `CR_TLS_CERT` + `CR_TLS_KEY` (PEM files) to terminate it in the process instead.
+
+## Tests
+- `node test/regress.mjs`: differential. The same scripted client session (161 checks) runs against the frozen pre-split server (`bridge/server.orig.mjs`) and five layouts: split server over HTTP, split server over wss, coordinator + device as two processes over wss driven through HTTP, and the same driven through WebSocket. Every response must be identical. `--variants=curws,fedws` picks some; `--cross` checks that runs started by the old / new server are adopted by the other.
+- `node test/transport.mjs`: what the reference cannot express: upgrade rejections (credential, origin, peer, path, plain `ws://`), size limits (a 20 MB frame; > 160 MB is cut off), malformed frames, disconnect + re-attach, reconnect, no device / device killed mid-run / coordinator restarted, bad device credentials, 25 MB files across the device hop with Range and aborted downloads.
+- The browser path: `node test/browser-server.mjs` starts a TLS bridge with the fake `claude`; drive the PWA with `playwright-cli open https://127.0.0.1:7996/ --browser=chromium --config=test/browser.pw.json` (token `test`).
+

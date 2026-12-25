@@ -1,0 +1,9 @@
+{
+  "name": "claude-remote",
+  "private": true,
+  "description": "Claude Code from your phone, over Tailscale (bridge + PWA)",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

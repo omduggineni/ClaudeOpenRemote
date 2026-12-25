@@ -11,3 +11,7 @@ DerivedData/
 # test scratch
 test/.work/
 .DS_Store
+node_modules/
+test/.tls/
+.playwright-cli/
+test/.work/

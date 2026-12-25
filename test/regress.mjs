@@ -3,78 +3,64 @@
 // Starts a REFERENCE server (default: bridge/server.orig.mjs, the pre-split single-file server) and the CURRENT bridge/server.mjs,
 // both against the same fake `claude` (test/fake-claude.mjs) and the same fixtures, runs one scripted client session against each
 // and compares every response (status, content type, body, SSE events, file bytes/headers) after normalising ids and timestamps.
-//   node test/regress.mjs                  compare server.orig.mjs vs server.mjs
-//   node test/regress.mjs --only current   just run the current server and print its log (no reference needed)
+//   node test/regress.mjs                          every variant below against the reference
+//   node test/regress.mjs --variants=cur,curws     only these (the reference always runs)
+//   node test/regress.mjs --cross                  runs started by the old / new server are adopted by the other
+// Variants (same scripted client session each time; every response is compared with the reference's):
+//   ref     the pre-split single-file server, HTTP/SSE            cur     the split server, HTTP/SSE
+//   curws   the split server, client talks WebSocket over TLS (wss)
+//   fedhttp coordinator + device as two processes (device dials wss://), client uses the HTTP front end
+//   fedws   the same two processes, client talks wss
+// TLS uses a throwaway self-signed certificate (test/.tls, created with openssl) that this script trusts via NODE_EXTRA_CA_CERTS.
 // Nothing here touches the real ~/.claude, ~/.claude-remote or the live bridge: HOME, CR_HOME and RUNS_DIR are redirected.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import net from 'node:net';
-import { spawn } from 'node:child_process';
-
-const TEST_DIR = path.dirname(new URL(import.meta.url).pathname), BRIDGE = path.join(TEST_DIR, '..', 'bridge');
-const WORK = path.join(TEST_DIR, '.work');
-const REF = process.env.REF_SERVER || 'server.orig.mjs', CUR = 'server.mjs';
-const only = process.argv.includes('--only');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const SID = '5a5a5a5a-0000-4000-8000-000000000001', SID2 = '5a5a5a5a-0000-4000-8000-000000000002';
-
-// ------------------------------------------------------------------ fixtures
-function fixtures() {
-  fs.rmSync(WORK, { recursive: true, force: true });
-  const home = path.join(WORK, 'home'), proj = path.join(home, '.claude', 'projects', '-proj');
-  fs.mkdirSync(proj, { recursive: true }); fs.mkdirSync(path.join(WORK, 'files', 'dir'), { recursive: true });
-  const L = (o) => JSON.stringify(o);
-  const lines = [L({ type: 'user', cwd: '/proj', message: { content: 'hello there' } }),
-    L({ type: 'assistant', message: { content: [{ type: 'text', text: 'Hi!' }, { type: 'tool_use', id: 't1', name: 'Agent', input: { description: 'sub' } }] } }),
-    L({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'done' }] } }),
-    L({ type: 'user', message: { content: '<command-name>/foo</command-name><command-args>x y</command-args>' } }),
-    L({ type: 'user', isCompactSummary: true, message: { content: 'summary' } }),
-    L({ type: 'system', subtype: 'local_command', content: '<local-command-stdout>\u001b[1mout\u001b[0m</local-command-stdout>' })];
-  for (let i = 0; i < 70; i++) { lines.push(L({ type: 'user', message: { content: 'q' + i } })); lines.push(L({ type: 'assistant', message: { content: [{ type: 'text', text: 'a' + i }, { type: 'tool_use', id: 'x' + i, name: 'Bash', input: { command: 'echo ' + i } }] } })); }
-  fs.writeFileSync(path.join(proj, SID + '.jsonl'), lines.join('\n') + '\n');
-  fs.mkdirSync(path.join(proj, SID, 'subagents'), { recursive: true });
-  fs.writeFileSync(path.join(proj, SID, 'subagents', 'a.meta.json'), L({ toolUseId: 't1' }));
-  fs.writeFileSync(path.join(proj, SID, 'subagents', 'a.jsonl'), L({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 's1', name: 'Read', input: { file_path: '/x' } }] } }) + '\n');
-  fs.writeFileSync(path.join(proj, SID2 + '.jsonl'), L({ type: 'user', cwd: '/other', message: { content: 'second session with a rather long title '.repeat(6) } }) + '\n');
-  const f = path.join(WORK, 'files');
-  fs.writeFileSync(path.join(f, 'note.txt'), '0123456789abcdefghij'); fs.writeFileSync(path.join(f, 'empty.txt'), '');
-  fs.writeFileSync(path.join(f, 'pic.png'), Buffer.from('89504e470d0a1a0a', 'hex')); fs.writeFileSync(path.join(f, 'blob.xyz'), crypto.randomBytes(5000));
-  fs.writeFileSync(path.join(home, 'in-home.md'), '# home file');
-  return { home, files: f };
-}
-
-// ------------------------------------------------------------------ server lifecycle
-function server(script, tag, port, fx, extraEnv = {}) {
-  const dirs = { runs: path.join(WORK, 'runs-' + tag), crhome: path.join(WORK, 'cr-' + tag) };
-  fs.mkdirSync(dirs.runs, { recursive: true }); fs.mkdirSync(dirs.crhome, { recursive: true });
-  const env = { ...process.env, HOME: fx.home, CR_HOME: dirs.crhome, RUNS_DIR: dirs.runs, PORT: String(port), BIND_HOST: '127.0.0.1', BRIDGE_TOKEN: 'test',
-    CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), FAKE_PID_FILE: path.join(WORK, 'btw-' + tag + '.pid'), FAKE_TRIGGER: path.join(WORK, 'trigger-' + tag), SERVE_LOOPBACK: '1', ...extraEnv };
-  if (env.SERVE_LOOPBACK === '0') delete env.SERVE_LOOPBACK;
-  const log = fs.openSync(path.join(WORK, tag + '.log'), 'a');
-  let child;
-  const s = {
-    base: `http://127.0.0.1:${port}`, pidFile: env.FAKE_PID_FILE, trigger: env.FAKE_TRIGGER, dirs,
-    async start() {
-      child = spawn(process.execPath, [path.join(BRIDGE, script)], { cwd: BRIDGE, env, stdio: ['ignore', log, log] });
-      for (let i = 0; i < 100; i++) { try { await fetch(s.base + '/', { method: 'POST' }); return; } catch { await sleep(100); } }
-      throw new Error(tag + ' did not start (see ' + path.join(WORK, tag + '.log') + ')');
-    },
-    async stop() { child?.kill('SIGTERM'); await sleep(300); },
-  };
-  return s;
-}
+import { route, connect } from '../web/rpc.mjs';
+import { TEST_DIR, BRIDGE, WORK, CERT, KEY, REF, CUR, sleep, SID, SID2, fixtures, server, federated, H } from './lib.mjs';
+const VARIANT_ARG = (process.argv.find((a) => a.startsWith('--variants=')) || '').slice(11);
 
 // ------------------------------------------------------------------ client helpers
-const H = { authorization: 'Bearer test', 'content-type': 'application/json' };
-function client(base, record) {
+function client(base, record, transport = 'http') {
+  // ---- the WebSocket way: the same rpc.mjs the PWA runs (one multiplexed socket; routes map to ops exactly as the PWA's api() does)
+  let conn = null; const ws = () => (conn ||= connect({ url: base.replace(/^http/, 'ws') + '/ws', token: 'test', insecure: base.startsWith('http:') }));
+  const wsApi = async (method, p, body) => {
+    const u = new URL(p, 'http://x'), r = route(method, u.pathname, u.searchParams);
+    if (!r) return { status: 404, ctype: 'application/json', body: { error: 'not found' } };
+    if (r.kind === 'stream') { // only refusals are expected here; a stream that did open is closed again
+      const sub = await ws().remote.stream(r.op, r.post ? body : r.params, { open() {}, write() {}, end() {} });
+      if (sub.close) { sub.close(); return { status: 200, ctype: 'text/event-stream' }; }
+      return { status: sub.status, ctype: 'application/json', body: sub.body };
+    }
+    const res = await ws().remote.call(r.op, r.post ? body : r.params);
+    return { status: res.status, ctype: 'application/json', body: res.body };
+  };
+  const wsSse = async (method, p, body, until, ms) => {
+    const u = new URL(p, 'http://x'), r = route(method, u.pathname, u.searchParams);
+    if (!r || r.kind !== 'stream') return wsApi(method, p, body);
+    const events = [], ids = []; let reason = 'ended', sub = null, finish, check = false; const done = new Promise((res) => (finish = res));
+    const stop = (why) => { if (reason === 'ended') { reason = why; sub?.close(); finish(); } };
+    const sink = { open() {}, end() { finish(); },
+      write(e) { events.push(e); ids.push(String(e.seq)); if (!check) { check = true; setImmediate(() => { check = false; if (until(events)) stop('client-disconnect'); }); } } }; // (like HTTP: judged per burst)
+    const timer = setTimeout(() => stop('timeout'), ms);
+    sub = await ws().remote.stream(r.op, r.post ? body : r.params, sink);
+    if (!sub.close) { clearTimeout(timer); return { status: sub.status, ctype: 'application/json', body: sub.body }; }
+    await done; clearTimeout(timer); return { status: 200, ctype: 'text/event-stream', ids, events, reason };
+  };
+  // a stream cut by the client is compared up to the event that satisfied `until` (what follows depends on packet timing)
+  const trim = (res, until) => { if (res.reason === 'client-disconnect') { let k = 1; while (k < res.events.length && !until(res.events.slice(0, k))) k++; res.events = res.events.slice(0, k); res.ids = res.ids.slice(0, k); } return res; };
+  const hangBtw = (signal) => transport === 'ws' ? ws().remote.call('btw', { question: 'hang' }, { signal }).catch(() => 'aborted')
+    : fetch(base + '/api/btw', { method: 'POST', headers: H, body: JSON.stringify({ question: 'hang' }), signal }).catch(() => 'aborted');
   const api = async (method, p, body, headers = H) => {
+    if (transport === 'ws' && headers === H && p.startsWith('/api/')) return wsApi(method, p, body); // (static files are always plain HTTP)
     const r = await fetch(base + p, { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) });
     const text = await r.text(); let j; try { j = JSON.parse(text); } catch {}
     return { status: r.status, ctype: r.headers.get('content-type'), body: j ?? text };
   };
   // Read an SSE response until it ends or `until(events)` is true (then the client disconnects, like a locked phone).
-  const sse = async (method, p, body, until = () => false, ms = 10000) => {
+  const sse = async (method, p, body, until = () => false, ms = 10000) => trim(await (transport === 'ws' ? wsSse(method, p, body, until, ms) : sseHttp(method, p, body, until, ms)), until);
+  const sseHttp = async (method, p, body, until, ms) => {
     const ac = new AbortController(), timer = setTimeout(() => ac.abort(), ms);
     const r = await fetch(base + p, { method, headers: H, body: body === undefined ? undefined : JSON.stringify(body), signal: ac.signal });
     const ctype = r.headers.get('content-type') || '';
@@ -100,12 +86,12 @@ function client(base, record) {
     const h = {}; for (const k of ['content-type', 'content-length', 'content-range', 'content-disposition', 'accept-ranges', 'content-security-policy', 'x-content-type-options', 'cache-control']) if (r.headers.get(k) != null) h[k] = r.headers.get(k);
     return { status: r.status, headers: h, size: b.length, sha: crypto.createHash('sha1').update(b).digest('hex'), text: b.length < 200 ? b.toString('utf8') : undefined };
   };
-  return { api, sse, has, bytes, rec: (label, value) => record.push([label, value]) };
+  return { api, sse, has, bytes, hangBtw, ws, rec: (label, value) => record.push([label, value]), close: () => conn?.close() };
 }
 
 // ------------------------------------------------------------------ the scripted session
-async function scenario(srv, fx, restart) {
-  const log = [], c = client(srv.base, log), { api, sse, has, rec } = c;
+async function scenario(srv, fx, restart, transport = 'http') {
+  const log = [], c = client(srv.base, log, transport), { api, sse, has, rec } = c;
   const noauth = {}, bad = { authorization: 'Bearer nope' };
 
   // auth + static + routing
@@ -207,7 +193,7 @@ async function scenario(srv, fx, restart) {
   rec('btw ok', await api('POST', '/api/btw', { question: 'what is 2+2', sessionId: SID, cwd: fx.files, model: 'haiku' }));
   rec('btw missing', await api('POST', '/api/btw', {})); rec('btw non-string', await api('POST', '/api/btw', { question: 7 }));
   const ac = new AbortController(); fs.rmSync(srv.pidFile, { force: true });
-  const hung = fetch(srv.base + '/api/btw', { method: 'POST', headers: H, body: JSON.stringify({ question: 'hang' }), signal: ac.signal }).catch(() => 'aborted');
+  const hung = c.hangBtw(ac.signal);
   await sleep(1000); const pid = Number(fs.readFileSync(srv.pidFile, 'utf8')); const aliveBefore = (() => { try { process.kill(pid, 0); return true; } catch { return false; } })();
   ac.abort(); await hung; await sleep(1000);
   const aliveAfter = (() => { try { process.kill(pid, 0); return true; } catch { return false; } })();
@@ -261,6 +247,7 @@ async function scenario(srv, fx, restart) {
   rec('adopted finished', await sse('GET', `/api/runs/${liveId}/events?after=0`));
   // files signed before the restart still verify (the link key is stable across restarts)
   rec('file after restart', await c.bytes(U));
+  c.close();
   return log;
 }
 
@@ -274,9 +261,10 @@ function normalise(log) {
   try { return JSON.parse(s); } catch (e) { const n = Number(/position (\d+)/.exec(e.message)?.[1]); console.error('normalise failed near:', s.slice(Math.max(0, n - 150), n + 80)); throw e; }
 }
 
-async function runOne(script, tag, port, fx) {
-  const srv = server(script, tag, port, fx); await srv.start();
-  try { return normalise(await scenario(srv, fx, async () => { await srv.stop(); await srv.start(); })); }
+async function runOne(v, tag, port, fx) {
+  const srv = v.fed ? federated(tag, port, fx) : server(v.script, tag, port, fx, v.tls ? { CR_TLS_CERT: CERT, CR_TLS_KEY: KEY } : {});
+  await srv.start();
+  try { return normalise(await scenario(srv, fx, v.fed ? () => srv.restartDevice() : async () => { await srv.stop(); await srv.start(); }, v.transport)); }
   finally { await srv.stop(); }
 }
 async function peerChecks(script, tag, port, fx) { // without SERVE_LOOPBACK a loopback peer is refused
@@ -310,23 +298,30 @@ if (process.argv.includes('--cross')) {
   process.exit(bad ? 1 : 0);
 }
 
+const VARIANTS = {
+  ref: { script: REF, transport: 'http', port: 7991 }, cur: { script: CUR, transport: 'http', port: 7992 },
+  curws: { script: CUR, transport: 'ws', tls: true, port: 7993 },
+  fedhttp: { fed: true, transport: 'http', port: 7994 }, fedws: { fed: true, transport: 'ws', port: 7995 },
+};
+const chosen = ['ref', ...(VARIANT_ARG ? VARIANT_ARG.split(',').filter((x) => x !== 'ref') : Object.keys(VARIANTS).filter((x) => x !== 'ref'))];
+for (const n of chosen) if (!VARIANTS[n]) throw new Error('unknown variant ' + n + ' (have ' + Object.keys(VARIANTS).join(', ') + ')');
 const fx = fixtures();
 const results = {};
-const kinds = only ? [['cur', CUR, 7992]] : [['ref', REF, 7991], ['cur', CUR, 7992]];
-for (const [tag, script, port] of kinds) {
-  if (!fs.existsSync(path.join(BRIDGE, script))) throw new Error('missing ' + script);
-  console.log(`running scenario against ${script} ...`);
-  const t0 = Date.now(); results[tag] = { log: await runOne(script, tag, port, fx), peer: await peerChecks(script, tag, port + 10, fx) };
+for (const tag of chosen) {
+  const v = VARIANTS[tag]; if (v.script && !fs.existsSync(path.join(BRIDGE, v.script))) throw new Error('missing ' + v.script);
+  console.log(`running scenario: ${tag} ...`);
+  const t0 = Date.now(); results[tag] = { log: await runOne(v, tag, v.port, fx), peer: v.fed || v.tls ? null : await peerChecks(v.script, tag, v.port + 10, fx) };
   console.log(`  ${results[tag].log.length} checks in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 }
 fs.writeFileSync(path.join(WORK, 'results.json'), JSON.stringify(results, null, 1));
-if (only) { console.log(JSON.stringify(results.cur.log, null, 1).slice(0, 4000)); process.exit(0); }
-let bad = 0;
-const A = results.ref.log, B = results.cur.log;
-if (JSON.stringify(results.ref.peer) !== JSON.stringify(results.cur.peer)) { bad++; console.log('DIFF peer checks', results.ref.peer, results.cur.peer); }
-for (let i = 0; i < Math.max(A.length, B.length); i++) {
-  const a = JSON.stringify(A[i]), b = JSON.stringify(B[i]);
-  if (a !== b) { bad++; console.log(`DIFF [${i}] ${A[i]?.[0]} / ${B[i]?.[0]}\n  ref: ${a?.slice(0, 600)}\n  cur: ${b?.slice(0, 600)}`); }
+let bad = 0; const A = results.ref.log;
+for (const tag of chosen.slice(1)) {
+  const B = results[tag].log; let d = 0;
+  if (results[tag].peer && JSON.stringify(results.ref.peer) !== JSON.stringify(results[tag].peer)) { d++; console.log(`DIFF [${tag}] peer checks`, results.ref.peer, results[tag].peer); }
+  for (let i = 0; i < Math.max(A.length, B.length); i++) {
+    const a = JSON.stringify(A[i]), b = JSON.stringify(B[i]);
+    if (a !== b) { d++; console.log(`DIFF [${tag}] #${i} ${A[i]?.[0]} / ${B[i]?.[0]}\n  ref: ${a?.slice(0, 500)}\n  ${tag}: ${b?.slice(0, 500)}`); }
+  }
+  console.log(d ? `${tag}: ${d} DIFFERENCES out of ${A.length} checks` : `${tag}: IDENTICAL to the reference (${A.length} checks)`); bad += d;
 }
-console.log(bad ? `\n${bad} DIFFERENCES out of ${A.length} checks` : `\nIDENTICAL: all ${A.length} checks match (peer checks: ${JSON.stringify(results.cur.peer)})`);
 process.exit(bad ? 1 : 0);

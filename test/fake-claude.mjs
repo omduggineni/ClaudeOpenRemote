@@ -12,7 +12,7 @@ if (!args.includes('--input-format')) { // btw mode
   const q = args[1] || '';
   if (process.env.FAKE_PID_FILE) fs.writeFileSync(process.env.FAKE_PID_FILE, String(process.pid));
   if (q.includes('hang')) setInterval(() => {}, 1e6);
-  else { console.log(JSON.stringify({ result: 'btw:' + q.split('\n').pop(), is_error: false })); process.exit(0); }
+  else process.stdout.write(JSON.stringify({ result: 'btw:' + q.split('\n').pop(), is_error: false }) + '\n', () => process.exit(0)); // (flush before exiting: big replies)
 } else {
   const ri = args.indexOf('--resume'), SID = ri >= 0 ? args[ri + 1] : crypto.randomUUID();
   const base = { session_id: SID };

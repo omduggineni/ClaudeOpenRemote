@@ -1,17 +1,26 @@
-// Coordinator core of the Claude Remote bridge: the HTTP side. Serves the PWA, checks the caller (Tailscale peer + bearer token),
-// maps /api/* requests onto device operations and frames the results (JSON, SSE, file bytes).
-// It never touches the `claude` CLI, transcripts, runs or secrets itself: all of that goes through the device interface
-// (see device.mjs for its shape), so the device can be this process's own device core or, later, one on another computer.
+// Coordinator core of the Claude Remote bridge: the network side. Serves the PWA, checks the caller (Tailscale peer + credential) and
+// maps requests onto device operations. It never touches the `claude` CLI, transcripts, runs or secrets itself: all of that goes
+// through the device interface (see device.mjs), which is either this process's own device core (standalone) or a device on another
+// computer that dialled in over a WebSocket (see device-link.mjs).
+//
+// Front ends, all onto the same device interface:
+//   WebSocket  /ws      the PWA: one multiplexed socket (web/rpc.mjs protocol); the way the PWA talks
+//   WebSocket  /device  a remote device dialling in (only when a deviceLink is given)
+//   HTTP       /api/*   JSON + SSE: kept for the iOS app and tools; each route maps to the same op via route()
+//   HTTP       /api/file  signed attachment links (an <img>/<video> tag cannot load from a socket), + the static PWA files
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { route, createPeer } from '../web/rpc.mjs';
+import { acceptWs } from './wsserver.mjs';
 
 const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const readBody = (req) => new Promise((r) => { let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => r(b ? JSON.parse(b) : {})); });
 const safeEq = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml' };
 const SSE_HEADERS = { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'x-accel-buffering': 'no' };
+const MAX_CLIENTS = 20;
 
 // Tailscale-only peer check (defence in depth on top of the bind address). `loopbackOk` is needed for `tailscale serve` (HTTPS),
 // which proxies from 127.0.0.1.
@@ -36,8 +45,9 @@ function sseSink(res) {
   };
 }
 
-export function createCoordinator({ device, token, webDir, loopbackOk = false }) {
+export function createCoordinator({ device, token, webDir, loopbackOk = false, deviceLink = null }) {
   const peerAllowed = makePeerCheck(loopbackOk);
+  let wsClients = 0;
 
   function serveStatic(req, res, pathname) {
     const rel = pathname === '/' ? '/index.html' : pathname;
@@ -60,46 +70,58 @@ export function createCoordinator({ device, token, webDir, loopbackOk = false })
   }
 
   // Signed attachment links need no bearer token (so <img>/<video> work); the device verifies the signature.
-  function serveFile(req, res, url) {
+  async function serveFile(req, res, url) {
     const q = url.searchParams;
-    const r = device.file({ method: req.method, p: q.get('p') || '', exp: q.get('exp') || '', sig: q.get('sig') || '', download: q.get('download') === '1', range: req.headers.range });
+    const r = await device.file({ method: req.method, p: q.get('p') || '', exp: q.get('exp') || '', sig: q.get('sig') || '', download: q.get('download') === '1', range: req.headers.range });
     if (r.body !== undefined) return reply(res, r);
     res.writeHead(r.status, r.headers);
     if (!r.stream) return res.end();
     r.stream.on('error', () => res.destroy()); res.on('close', () => r.stream.destroy()); r.stream.pipe(res);
   }
 
-  return async function handler(req, res) {
+  async function handler(req, res) {
     if (!peerAllowed(req.socket.remoteAddress)) { res.writeHead(403); return res.end(); }
     const url = new URL(req.url, 'http://x');
     if (!url.pathname.startsWith('/api/')) return req.method === 'GET' ? serveStatic(req, res, url.pathname) : json(res, 405, {});
-    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/api/file') return serveFile(req, res, url); // signed link, no bearer
-    const auth = (req.headers.authorization || '').replace(/^Bearer /, '');
-    if (!safeEq(auth, token)) return json(res, 401, { error: 'unauthorized' });
     try {
-      const q = url.searchParams, get = req.method === 'GET', post = req.method === 'POST';
-      if (get && url.pathname === '/api/info') return reply(res, await device.call('info'));
-      if (get && url.pathname === '/api/sessions') return reply(res, await device.call('sessions'));
-      const m = url.pathname.match(/^\/api\/sessions\/([^/]+)$/);
-      if (get && m) return reply(res, await device.call('session', { id: m[1], limit: q.get('limit'), before: q.get('before') }));
-      if (post && url.pathname === '/api/chat') return await stream(res, 'chat', await readBody(req)); // (await: errors become a 500 below)
-      if (get && url.pathname === '/api/runs') return reply(res, await device.call('runs'));
-      const rm = url.pathname.match(/^\/api\/runs\/([0-9a-f-]{36})\/events$/i);
-      if (get && rm) return await stream(res, 'events', { id: rm[1], after: q.get('after') });
-      if (post && url.pathname === '/api/attachments') return reply(res, await device.call('attachments', await readBody(req)));
-      if (post && url.pathname === '/api/permission') return reply(res, await device.call('permission', await readBody(req)));
-      if (post && url.pathname === '/api/secret') return reply(res, await device.call('secret', await readBody(req))); // body holds the value: never log it
-      if (get && url.pathname === '/api/secrets') return reply(res, await device.call('secrets', { sessionId: q.get('sessionId') }));
-      if (post && url.pathname === '/api/secrets/delete') return reply(res, await device.call('secretsDelete', await readBody(req)));
-      if (post && url.pathname === '/api/answer') return reply(res, await device.call('answer', await readBody(req)));
-      if (post && url.pathname === '/api/btw') {
+      if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/api/file') return await serveFile(req, res, url); // signed link, no bearer
+      const auth = (req.headers.authorization || '').replace(/^Bearer /, '');
+      if (!safeEq(auth, token)) return json(res, 401, { error: 'unauthorized' });
+      const r = route(req.method, url.pathname, url.searchParams);
+      if (!r) return json(res, 404, { error: 'not found' });
+      const params = r.post ? await readBody(req) : r.params; // (the body of /api/secret holds a secret value: never logged)
+      if (r.kind === 'stream') return await stream(res, r.op, params);
+      if (r.op === 'btw') {
         const ac = new AbortController();
         res.on('close', () => { if (!res.writableEnded) ac.abort(); }); // client went away: stop the side question
-        return reply(res, await device.call('btw', await readBody(req), { signal: ac.signal }));
+        return reply(res, await device.call(r.op, params, { signal: ac.signal }));
       }
-      if (get && url.pathname === '/api/commands') return reply(res, await device.call('commands', { cwd: q.get('cwd') }));
-      if (post && url.pathname === '/api/cancel') return reply(res, await device.call('cancel', await readBody(req)));
-      json(res, 404, { error: 'not found' });
+      return reply(res, await device.call(r.op, params));
     } catch (e) { json(res, 500, { error: String(e) }); }
-  };
+  }
+
+  // WebSocket upgrades. Same peer rule as HTTP; browsers must be same-origin (no cross-site hijacking); the credential is checked by
+  // acceptWs before the connection is used.
+  async function upgrade(req, socket, head) {
+    const refuse = (code, msg) => { try { socket.end(`HTTP/1.1 ${code} ${msg}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch {} };
+    if (!peerAllowed(req.socket.remoteAddress)) return refuse(403, 'Forbidden');
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname === '/ws') {
+      const origin = req.headers.origin;
+      if (origin) { let host = null; try { host = new URL(origin).host; } catch {} if (host !== req.headers.host) return refuse(403, 'Forbidden'); }
+      if (wsClients >= MAX_CLIENTS) return refuse(503, 'Service Unavailable');
+      const ws = await acceptWs(req, socket, head, { tokens: [token] }); if (!ws) return;
+      wsClients++; ws.on('close', () => wsClients--);
+      createPeer(ws, { handler: { call: (...a) => device.call(...a), stream: (...a) => device.stream(...a) } }); // no `file`: links stay HTTP
+      return;
+    }
+    if (url.pathname === '/device' && deviceLink) {
+      const ws = await acceptWs(req, socket, head, { tokens: [deviceLink.token] }); if (!ws) return;
+      deviceLink.attach(createPeer(ws, {}));
+      return;
+    }
+    refuse(404, 'Not Found');
+  }
+
+  return { handler, upgrade };
 }

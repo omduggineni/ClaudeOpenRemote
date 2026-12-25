@@ -3,6 +3,7 @@
 #        ./run-bridge.sh --http  -> HTTP on the Tailscale IP only (no HTTPS proxy)
 # Never uses `tailscale funnel` (that would expose it to the public internet).
 cd "$(dirname "$0")/bridge" || exit 1
+[[ -d ../node_modules/ws ]] || (cd .. && npm ci --omit=dev --no-audit --no-fund) || { echo "npm ci failed: the bridge needs its dependencies (ws)"; exit 1; }  # first run after pulling the WebSocket transport
 if [[ "$1" != "--http" ]]; then  # HTTPS (tailscale serve) is the default so the phone PWA works under the LaunchAgent; pass --http for Tailscale-IP-only
   export SERVE_LOOPBACK=1
   # At login Tailscale may not be ready yet, so retry for ~2 minutes instead of failing once.

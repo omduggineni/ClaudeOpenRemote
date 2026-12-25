@@ -16,10 +16,23 @@ const base = (p) => (p || '').split('/').filter(Boolean).pop() || '/';
 const opts = (o, cur) => Object.entries(o).map(([k, v]) => `<option value="${esc(k)}" ${k === cur ? 'selected' : ''}>${esc(v)}</option>`).join('');
 
 // ---------- API
-async function api(path, body) {
-  const r = await fetch(path, { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + S.token, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
-  if (r.status === 401) { S.token = ''; delete LS.token; render(); throw new Error('Unauthorized'); }
-  return r.json();
+// Everything except the static files and attachment downloads goes over ONE WebSocket (rpc.mjs). It is wss:// whenever the page itself
+// is https (the normal case, via `tailscale serve`); a page opened over plain http:// (e.g. the Tailscale IP) can only use ws://.
+const rpcMod = import('/rpc.mjs');
+let RPC = null, rpcToken = null;
+async function rpc() {
+  const m = await rpcMod;
+  if (!RPC || rpcToken !== S.token) {
+    RPC?.close(); rpcToken = S.token; const secure = location.protocol === 'https:';
+    RPC = m.connect({ url: `${secure ? 'wss' : 'ws'}://${location.host}/ws`, token: S.token, insecure: !secure,
+      onAuthFail: () => { S.token = ''; delete LS.token; render(); } });
+  }
+  return RPC;
+}
+async function api(path, body) { // same call shape as the old fetch-based helper; returns the reply body
+  const m = await rpcMod, u = new URL(path, location.href), r = m.route(body ? 'POST' : 'GET', u.pathname, u.searchParams);
+  if (!r || r.kind !== 'call') throw new Error('unknown endpoint ' + path);
+  return (await (await rpc()).remote.call(r.op, r.post ? body : r.params)).body;
 }
 async function refresh() {
   try { const [i, s] = await Promise.all([api('/api/info'), api('/api/sessions')]); S.info = i; S.sessions = s; S.online = true;
@@ -501,8 +514,18 @@ async function showSecretList(c) {
 
 // ---------- chat streaming
 // The run lives on the Mac and keeps going if this page is suspended/closed. We re-attach and replay missed events.
-const authH = () => ({ Authorization: 'Bearer ' + S.token });
-const attachOpener = (c) => (signal) => fetch(`/api/runs/${c.reqId}/events?after=${c.lastSeq}`, { headers: authH(), signal });
+// An opener starts a stream and resolves to { status, json() } (refused: 409 / 404 ...) or { status: 200, events } (async iterable of events).
+// Aborting the signal unsubscribes; a dropped socket just ends `events`, and streamRun re-attaches from the last seq it saw.
+const streamOpener = (op, params) => async (signal) => {
+  const client = await rpc(), q = []; let ended = false, wake = null;
+  const sink = { open() {}, write(e) { q.push(e); wake?.(); }, end() { ended = true; wake?.(); } };
+  const r = await client.remote.stream(op, params, sink);
+  if (!r.close) return { status: r.status, json: async () => r.body };
+  const stop = () => { r.close(); ended = true; wake?.(); };
+  if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+  return { status: 200, events: (async function* () { for (;;) { while (q.length) yield q.shift(); if (ended) return; await new Promise((res) => (wake = res)); } })() };
+};
+const attachOpener = (c) => streamOpener('events', { id: c.reqId, after: c.lastSeq });
 const newId = () => { const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -512,8 +535,7 @@ async function sendChat(prompt) {
   // client-chosen run id: if the POST response is lost, retrying with the same id re-attaches instead of starting a second run
   const id = newId();
   c.msgs.push({ r: 'u', t: prompt, imgs: images.map((i) => i.url) }); c.error = null; c.lastSeq = 0; c.reqId = id; c.gotEvent = false; c.attached = false;
-  await streamRun((signal) => fetch('/api/chat', { method: 'POST', signal, headers: { ...authH(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: S.model, effort: S.effort, permissionMode: S.perm, caps: ['question', 'secret'] }) }));
+  await streamRun(streamOpener('chat', { id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: S.model, effort: S.effort, permissionMode: S.perm, caps: ['question', 'secret'] }));
 }
 
 async function streamRun(open) {
@@ -550,15 +572,8 @@ async function streamRun(open) {
 // A run keeps streaming into its own chat object even after the user navigates to another chat; only render if it's the visible one.
 const show = (c, keep) => { if (S.chat === c) renderChat(keep); };
 async function consume(r, c) {
-  const reader = r.body.getReader(), dec = new TextDecoder(); let buf = '', spoken = '';
-  for (;;) {
-    const { done, value } = await reader.read(); if (done) break;
-    buf += dec.decode(value, { stream: true }); let i;
-    while ((i = buf.indexOf('\n\n')) >= 0) {
-      const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
-      const d = chunk.split('\n').find((l) => l.startsWith('data: ')); if (d) spoken += onEvent(JSON.parse(d.slice(6)), c);
-    }
-  }
+  let spoken = '';
+  for await (const e of r.events || []) spoken += onEvent(e, c); // (no events: refused with some other status; the loop in streamRun retries)
   return spoken;
 }
 const refreshQuiet = () => api('/api/sessions').then((s) => (S.sessions = s)).catch(() => {});
@@ -585,7 +600,11 @@ function onEvent(e, c) {
 }
 function stopChat() { const c = S.chat; c.stopped = true; if (c.reqId) api('/api/cancel', { requestId: c.reqId }); c.abort?.abort(); }
 // coming back to the app: drop a possibly-hung connection so the loop re-attaches immediately
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S.chat?.running) S.chat.abort?.abort(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  RPC?.reconnectNow(); RPC?.check();                      // the socket may have died while the page was suspended: find out now
+  if (S.chat?.running) S.chat.abort?.abort();
+});
 async function answerPerm(requestId, allow, remember) {
   const c = S.chat; c.pending = c.pending.filter((p) => p.requestId !== requestId); renderChat(true);
   await api('/api/permission', { chatId: c.reqId, requestId, allow, remember });
