@@ -4,6 +4,14 @@
 # Never uses `tailscale funnel` (that would expose it to the public internet).
 cd "$(dirname "$0")/bridge" || exit 1
 [[ -d ../node_modules/ws ]] || (cd .. && npm ci --omit=dev --no-audit --no-fund) || { echo "npm ci failed: the bridge needs its dependencies (ws)"; exit 1; }  # first run after pulling the WebSocket transport
+# Device mode: if ../device.conf exists, this computer is a DEVICE of a coordinator (see coordinator-main.mjs) instead of serving the PWA itself:
+# no listener and no `tailscale serve`; it dials out and logs in with this computer's Tailscale identity. Runs (the detached runner processes
+# and their logs in ../runs) are adopted exactly as after any other restart. Delete device.conf to go back to the standalone bridge below.
+# device.conf holds shell assignments such as:  CR_COORDINATOR=wss://claude-omscloset.<tailnet>.ts.net/device   CR_DEVICE_NAME="MacBook Pro"
+if [[ -f ../device.conf ]]; then
+  set -a; source ../device.conf; set +a
+  exec node device-main.mjs
+fi
 if [[ "$1" != "--http" ]]; then  # HTTPS (tailscale serve) is the default so the phone PWA works under the LaunchAgent; pass --http for Tailscale-IP-only
   export SERVE_LOOPBACK=1
   # At login Tailscale may not be ready yet, so retry for ~2 minutes instead of failing once.

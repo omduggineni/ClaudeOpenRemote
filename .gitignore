@@ -16,3 +16,4 @@ node_modules/
 test/.tls/
 .playwright-cli/
 test/.work/
+device.conf
