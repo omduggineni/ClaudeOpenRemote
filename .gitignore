@@ -1,0 +1,13 @@
+# secrets / per-machine state: never commit
+bridge/token.txt
+runs/
+logs/
+# build products
+build/
+app/*.app/
+*.xcuserstate
+xcuserdata/
+DerivedData/
+# test scratch
+test/.work/
+.DS_Store
