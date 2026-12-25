@@ -12,6 +12,7 @@
 //     CR_PUBLIC_URL          where users and devices reach this coordinator, e.g. https://claude-omscloset.<tailnet>.ts.net
 //     CR_DATA_DIR            state (default bridge/data): credentials.json (hashes of issued sessions), known-devices.json
 //     CR_USER_TTL_S / CR_DEVICE_TTL_S   how long a sign-in lasts (default 14 days for the PWA, 12 hours for a device; devices sign in again by themselves)
+//     CR_CACHE_MAX_MB        size cap of the session-history cache under CR_DATA_DIR/history (default 1024)
 //     CR_ALLOWED_USERS       optional, comma separated: only these tsidp accounts (email / login / sub) may sign in (default: any tailnet user,
 //                            each seeing only their own devices)
 //   PORT, BIND_HOST, SERVE_LOOPBACK   as in server.mjs;   CR_TLS_CERT + CR_TLS_KEY: terminate TLS here (otherwise `tailscale serve` does)
@@ -24,6 +25,7 @@ import { createOidc } from './oidc.mjs';
 import { createCredentials } from './credentials.mjs';
 import { createAccounts } from './accounts.mjs';
 import { createAuth } from './auth-routes.mjs';
+import { createHistory } from './history.mjs';
 
 const BRIDGE_DIR = path.dirname(new URL(import.meta.url).pathname);
 const PORT = Number(process.env.PORT || 7878);
@@ -54,7 +56,8 @@ if (OIDC) {
   const auth = createAuth({ oidc, creds: createCredentials({ file: path.join(dataDir, 'credentials.json') }), publicUrl: process.env.CR_PUBLIC_URL, allowedUsers: (process.env.CR_ALLOWED_USERS || '').split(','),
     ...(process.env.CR_USER_TTL_S ? { userTtlMs: Number(process.env.CR_USER_TTL_S) * 1000 } : {}), ...(process.env.CR_DEVICE_TTL_S ? { deviceTtlMs: Number(process.env.CR_DEVICE_TTL_S) * 1000 } : {}) });
   const accounts = createAccounts({ file: path.join(dataDir, 'known-devices.json'), defaultId: process.env.CR_DEFAULT_DEVICE || null });
-  mode = { auth, accounts };
+  const history = createHistory({ dir: path.join(dataDir, 'history'), maxBytes: Number(process.env.CR_CACHE_MAX_MB || 1024) * 1048576 });
+  mode = { auth, accounts, history };
   oidc.discover().then(() => console.log(`tsidp reachable: ${oidc.issuer}`), (e) => console.error(`WARNING: cannot reach tsidp yet (${e.message}); sign-in will fail until it can.`));
 } else {
   mode = { devices: createDevices({ file: DEVICES_FILE, sharedToken: DEVICE_TOKEN, userToken: TOKEN, defaultId: process.env.CR_DEFAULT_DEVICE || null }), token: TOKEN };

@@ -59,7 +59,7 @@ function selectDevice(id) {
 async function refresh() {
   await refreshDevices();
   const dev = S.dev;
-  try { const [i, s] = await Promise.all([api('/api/info'), api('/api/sessions')]); if (dev !== S.dev) return; S.info = i; S.sessions = s; S.online = true; // (the user may have switched computers meanwhile)
+  try { const [i, s] = await Promise.all([api('/api/info'), api('/api/sessions')]); if (dev !== S.dev) return; S.info = i; S.sessions = s; S.online = !S.devices.length || devOn(dev); // (the user may have switched computers meanwhile; a coordinator that caches history answers for an offline computer too: shown as offline)
     if (!S.folder || !i.folders.includes(S.folder)) save('folder', i.folders[0] || ''); }
   catch { if (dev === S.dev) S.online = false; }
   if (!S.chat && S.token) renderHome();

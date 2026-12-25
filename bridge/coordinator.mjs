@@ -8,7 +8,7 @@
 //
 // Two ways of knowing who is calling:
 //   token mode (default)  one user token (the PWA) and, for devices, per-device credentials in devices.json (see devices.mjs).
-//   OIDC mode             tsidp login (see auth-routes.mjs, oidc.mjs): users and devices log in with a Tailscale account, and a user is shown,
+//   OIDC mode             (+ a cache of each device's session list and chat pages, history.mjs) tsidp login (see auth-routes.mjs, oidc.mjs): users and devices log in with a Tailscale account, and a user is shown,
 //                         can route to and gets defaults among ONLY the devices that logged in with the same account (see accounts.mjs).
 //                         The static tokens are not accepted at all in this mode.
 //
@@ -60,7 +60,7 @@ function sseSink(res) {
 
 // `devices`: a registry (devices.mjs) of devices that dial in; or `device`: one in-process device (standalone).
 // `auth` + `accounts` (OIDC mode, see above) replace `token` and the static registry.
-export function createCoordinator({ device = null, devices = null, token = null, auth = null, accounts = null, webDir, loopbackOk = false, allowedHosts = [] }) {
+export function createCoordinator({ device = null, devices = null, token = null, auth = null, accounts = null, history = null, webDir, loopbackOk = false, allowedHosts = [] }) {
   const reg = auth ? null : devices || singleDevice(device, os.hostname().replace(/\.local$/, ''));
   const peerAllowed = makePeerCheck(loopbackOk);
   let wsClients = 0;
@@ -87,7 +87,11 @@ export function createCoordinator({ device = null, devices = null, token = null,
   // Links in an attachments reply get `&d=<device>` when the request named a device, so /api/file knows whose key signed them.
   // (In OIDC mode the tag is the device's global key: the link carries no bearer, and ids are only unique within an account.)
   const tagLinks = (R, r, id) => { if (id && r.status === 200 && Array.isArray(r.body)) { const d = R.key ? R.key(id) : id; for (const it of r.body) if (typeof it?.url === 'string') it.url += `&d=${encodeURIComponent(d)}`; } return r; };
-  const callOn = async (R, id, op, params, opts) => (op === 'devices' ? { status: 200, body: { devices: R.list(), default: R.defaultId } } : tagLinks(R, await R.resolve(id).call(op, params, opts), op === 'attachments' ? id : undefined));
+  const callOn = async (R, id, op, params, opts) => {
+    if (op === 'devices') return { status: 200, body: { devices: R.list(), default: R.defaultId } };
+    if (history) { const cached = await history.handle(R, id, op, params, opts); if (cached) return cached; } // OIDC mode: list / chat pages from the cache (history.mjs)
+    return tagLinks(R, await R.resolve(id).call(op, params, opts), op === 'attachments' ? id : undefined);
+  };
   const streamOn = (R, id, op, params, sink) => R.resolve(id).stream(op, params, sink);
 
   // Write a device reply { status, body } as JSON.

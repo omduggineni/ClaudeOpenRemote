@@ -43,6 +43,7 @@ export function route(method, pathname, q) {
   if (get && pathname === '/api/info') return call('info');
   if (get && pathname === '/api/devices') return call('devices');
   if (get && pathname === '/api/sessions') return call('sessions');
+  if (get && pathname === '/api/status') return call('status'); // every session's version and live state (the coordinator's history cache is built on it)
   let m = pathname.match(/^\/api\/sessions\/([^/]+)$/);
   if (get && m) return call('session', { id: m[1], limit: G('limit'), before: G('before') });
   if (post && pathname === '/api/chat') return { kind: 'stream', op: 'chat', params: {}, post: true };

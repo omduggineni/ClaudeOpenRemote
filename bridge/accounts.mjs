@@ -50,7 +50,7 @@ export function createAccounts({ file = null, defaultId = null, log = console.lo
       if (old) { old.peer.close(4000, 'replaced by a newer connection'); order[owner].splice(order[owner].indexOf(id), 1); }
       const l = { owner, id, peer, name: cleanName(announcedName) || known[owner]?.[id]?.name || id, since: now() };
       live.set(key, l); (order[owner] ||= []).push(id);
-      (known[owner] ||= {})[id] = { name: l.name, seen: now() }; persist();
+      (known[owner] ||= {})[id] = { ...(known[owner][id] || {}), name: l.name, seen: now() }; persist(); // (keeps the remembered-default mark)
       let expiry = null;
       if (exp) { expiry = setTimeout(() => peer.close(4401, 'credential expired'), Math.min(Math.max(exp - now(), 0), 2 ** 31 - 1)); expiry.unref?.(); }
       log(`device ${id} connected (account ${ownerTag(owner).slice(0, 6)})`);
@@ -63,10 +63,16 @@ export function createAccounts({ file = null, defaultId = null, log = console.lo
         list() { return ids().map((id) => { const l = live.get(deviceKey(owner, id)); return { id, name: l?.name || known[owner][id].name || id, connected: !!l, ...(l ? { since: l.since } : {}) }; }); },
         get defaultId() {
           if (defaultId) return known[owner]?.[defaultId] ? defaultId : null;
-          if (!sticky[owner] || !known[owner]?.[sticky[owner]]) sticky[owner] = (order[owner] || []).find((i) => known[owner]?.[i]) || null;
+          if (sticky[owner] === undefined) sticky[owner] = Object.keys(known[owner] || {}).find((i) => known[owner][i].def) || null; // remembered across restarts
+          if (!sticky[owner] || !known[owner]?.[sticky[owner]]) {
+            const first = (order[owner] || []).find((i) => known[owner]?.[i]) || null;
+            if (first) { sticky[owner] = first; for (const [i, d] of Object.entries(known[owner])) { if (i === first) d.def = true; else delete d.def; } persist(); }
+            else sticky[owner] = null;
+          }
           return sticky[owner];
         },
         key: (id) => deviceKey(owner, id),
+        knows: (id) => !!known[owner]?.[String(id)],   // a device of THIS account (online or not)
         resolve(id) {
           const none = id === undefined || id === null || id === '';
           if (none) {

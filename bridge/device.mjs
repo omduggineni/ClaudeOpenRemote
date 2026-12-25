@@ -123,6 +123,19 @@ function summarizeInput(i = {}) {
   return stripWrap(i.command) || i.file_path || i.pattern || i.url || i.description || i.prompt || JSON.stringify(i).slice(0, 200);
 }
 
+// The first lines of a transcript tell its working directory and title (what the session list shows). Immutable once written.
+function readHead(full, st) {
+  let buf;
+  try { const fd = fs.openSync(full, 'r'); buf = Buffer.alloc(Math.min(st.size, 65536)); fs.readSync(fd, buf, 0, buf.length, 0); fs.closeSync(fd); } catch { return null; }
+  let cwd = null, title = null;
+  for (const line of buf.toString('utf8').split('\n')) {
+    try { const e = JSON.parse(line); cwd ||= e.cwd;
+      if (!title && e.type === 'user' && !e.isMeta && !e.isSidechain && !e.isCompactSummary) { const k = classifyUser(textOf(e.message?.content)); if (k && k.kind !== 'out') title = k.text; }
+    } catch {}
+    if (cwd && title) break;
+  }
+  return title ? { cwd, title: title.replace(/\s+/g, ' ').slice(0, 120) } : null;
+}
 function listSessions() {
   const rows = [];
   if (!fs.existsSync(PROJECTS)) return rows;
@@ -130,22 +143,61 @@ function listSessions() {
     const dir = path.join(PROJECTS, d);
     let files; try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
     for (const f of files) {
-      const full = path.join(dir, f); let st, buf;
-      try { st = fs.statSync(full); if (st.size < 50) continue;
-        const fd = fs.openSync(full, 'r'); buf = Buffer.alloc(Math.min(st.size, 65536)); fs.readSync(fd, buf, 0, buf.length, 0); fs.closeSync(fd);
-      } catch { continue; }
-      let cwd = null, title = null;
-      for (const line of buf.toString('utf8').split('\n')) {
-        try { const e = JSON.parse(line); cwd ||= e.cwd;
-          if (!title && e.type === 'user' && !e.isMeta && !e.isSidechain && !e.isCompactSummary) { const k = classifyUser(textOf(e.message?.content)); if (k && k.kind !== 'out') title = k.text; }
-        } catch {}
-        if (cwd && title) break;
-      }
-      if (!title) continue;
-      rows.push({ id: f.replace('.jsonl', ''), title: title.replace(/\s+/g, ' ').slice(0, 120), cwd, updatedAt: st.mtimeMs });
+      const full = path.join(dir, f); let st;
+      try { st = fs.statSync(full); if (st.size < 50) continue; } catch { continue; }
+      const h = readHead(full, st); if (!h) continue;
+      rows.push({ id: f.replace('.jsonl', ''), title: h.title, cwd: h.cwd, updatedAt: st.mtimeMs });
     }
   }
   return rows.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100);
+}
+
+// ---- versions and status of ALL sessions: stat only, never parses a transcript. A coordinator that caches this device's history keys on
+// `version`: it changes whenever anything a client could see in the session changes (the transcript, its subagent files, or its secrets).
+function sessionVersion(file, id) {
+  const st = fs.statSync(file); let v = `${st.size}.${Math.floor(st.mtimeMs)}`;
+  try {
+    let n = 0, size = 0, mt = 0;
+    for (const f of fs.readdirSync(path.join(path.dirname(file), id, 'subagents'))) {
+      if (!f.endsWith('.jsonl') && !f.endsWith('.meta.json')) continue;
+      const x = fs.statSync(path.join(path.dirname(file), id, 'subagents', f)); n++; size += x.size; mt = Math.max(mt, x.mtimeMs);
+    }
+    if (n) v += `+${n}.${size}.${Math.floor(mt)}`;
+  } catch {}
+  if (vault.has(id)) v += `~${vault.rev}`; // masked text depends on the session's secrets
+  return v;
+}
+function statusSnapshot() {
+  const live = new Map(); for (const r of runs.values()) if (!r.done && r.sessionId) live.set(r.sessionId, r);
+  const rows = [];
+  if (!fs.existsSync(PROJECTS)) return rows;
+  for (const d of fs.readdirSync(PROJECTS)) {
+    const dir = path.join(PROJECTS, d);
+    let files; try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
+    for (const f of files) {
+      const full = path.join(dir, f), id = f.replace('.jsonl', '');
+      let st; try { st = fs.statSync(full); if (st.size < 50) continue; } catch { continue; }
+      const r = live.get(id);
+      rows.push({ id, version: sessionVersion(full, id), updatedAt: r ? Math.max(st.mtimeMs, r.activityAt || 0) : st.mtimeMs, running: !!r, waiting: !!r && r.pending.size > 0 });
+    }
+  }
+  return rows.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 5000);
+}
+// `watch` stream: a snapshot of every session's status, then deltas (a stat scan every few seconds while somebody is subscribed).
+const watchers = new Set(); let watchTimer = null, lastSnap = new Map();
+function watchTick() {
+  const snap = new Map(statusSnapshot().map((r) => [r.id, r])), changed = [], removed = [];
+  for (const [id, r] of snap) { const o = lastSnap.get(id); if (!o || o.version !== r.version || o.running !== r.running || o.waiting !== r.waiting || o.updatedAt !== r.updatedAt) changed.push(r); }
+  for (const id of lastSnap.keys()) if (!snap.has(id)) removed.push(id);
+  lastSnap = snap;
+  if (changed.length || removed.length) for (const w of watchers) w.write({ kind: 'delta', at: Date.now(), changed, removed });
+}
+function watch(sink) {
+  sink.open();
+  if (!watchers.size) { lastSnap = new Map(statusSnapshot().map((r) => [r.id, r])); watchTimer = setInterval(watchTick, 3000); watchTimer.unref?.(); }
+  sink.write({ kind: 'snapshot', at: Date.now(), sessions: [...lastSnap.values()] });
+  watchers.add(sink);
+  return { close() { watchers.delete(sink); if (!watchers.size) { clearInterval(watchTimer); watchTimer = null; } } };
 }
 function findTranscript(id) {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
@@ -542,15 +594,26 @@ async function call(op, p = {}, { signal } = {}) {
       return ok(listSessions().map((x) => { const r = live.get(x.id); return r ? { ...x, updatedAt: Math.max(x.updatedAt, r.activityAt || 0), running: true, waiting: r.pending.size > 0 } : x; })
         .sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || b.updatedAt - a.updatedAt));
     }
-    case 'session': { // params: { id, limit: string|null, before: string|null }
+    case 'status': return ok({ at: Date.now(), sessions: statusSnapshot() }); // every session: { id, version, updatedAt, running, waiting }
+    case 'sessionMeta': { // params: { ids } -> { id, title, cwd } (title null: no user prompt yet) for the sessions a cache has not seen
+      const out = [];
+      for (const id of (Array.isArray(p.ids) ? p.ids : []).slice(0, 200)) {
+        const f = typeof id === 'string' && findTranscript(id); if (!f) continue;
+        let h = null; try { h = readHead(f, fs.statSync(f)); } catch {}
+        out.push({ id, title: h?.title ?? null, cwd: h?.cwd ?? null });
+      }
+      return ok(out);
+    }
+    case 'session': { // params: { id, limit: string|null, before: string|null, withVersion?: true (adds `version`: the cache key of what is returned) }
       const f = findTranscript(p.id); if (!f) return err(404, 'not found');
+      const version = p.withVersion ? sessionVersion(f, p.id) : undefined; // taken BEFORE reading: the content is at least this new
       const pats = scrubFor(p.id); // (session secrets, if any, are masked in what is shown)
       if (p.limit == null) return ok(scrubDeep(parseTranscript(f), pats).value); // legacy: whole transcript
       // paged: the `limit` items ending just before index `before` (default: the end). Indexes count from the start, so they stay valid as the chat grows.
       const { cwd, title, items } = transcriptItems(f), total = items.length;
       const limit = Math.min(Math.max(Number(p.limit) || 60, 1), 500);
       const end = Math.min(Math.max(Number(p.before ?? total) || 0, 0), total), start = Math.max(0, end - limit);
-      return ok(scrubDeep({ cwd, title, total, start, items: items.slice(start, end) }, pats).value);
+      return ok(scrubDeep({ cwd, title, total, start, items: items.slice(start, end), ...(version ? { version } : {}) }, pats).value);
     }
     case 'runs': return ok([...runs.values()].filter((r) => !r.done).map((r) => ({ chatId: r.id, sessionId: r.sessionId, cwd: r.cwd, seq: r.seq, startedAt: r.startedAt })));
     case 'attachments': { // resolve marker paths -> signed URLs + metadata
@@ -590,6 +653,7 @@ async function stream(op, p = {}, sink) {
     if (live) return err(409, 'session is still running', { chatId: live.id, seq: live.seq });
     return subscribe(startRun(body), sink, 0);
   }
+  if (op === 'watch') return watch(sink);
   if (op === 'events') { // params: { id, after }
     const run = runs.get(p.id);
     return run ? subscribe(run, sink, Number(p.after) || 0) : err(404, 'run not found');

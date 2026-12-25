@@ -88,3 +88,18 @@ One coordinator serves any number of computers; the PWA gets a computer picker (
 - `node test/transport.mjs`: what the reference cannot express: upgrade rejections (credential, origin, peer, path, plain `ws://`), size limits (a 20 MB frame; > 160 MB is cut off), malformed frames, disconnect + re-attach, reconnect, no device / device killed mid-run / coordinator restarted, bad device credentials, 25 MB files across the device hop with Range and aborted downloads.
 - The browser path: `node test/browser-server.mjs` starts a TLS bridge with the fake `claude`; drive the PWA with `playwright-cli open https://127.0.0.1:7996/ --browser=chromium --config=test/browser.pw.json` (token `test`).
 
+
+## Session history cache (coordinator in OIDC mode)
+
+The coordinator keeps a cache of each device's session history, so listing sessions and simply reading a chat does not need the device
+(and keeps working while the device is offline):
+
+- **Device ops:** `status` (every session: `id`, `version`, `updatedAt`, `running`, `waiting`; stat only, `GET /api/status`), `sessionMeta`
+  (`{ids}` -> title and working directory), a `watch` stream (snapshot, then deltas), and an opt-in `version` on `session` replies.
+- **List:** built from the `watch` stream plus titles fetched once per session. Running / waiting always come from the device.
+- **Chat pages:** stored per (session, limit, before) with the session's `version`; served while the version the device last reported is
+  unchanged, refetched on any change (never merged: tool results and subagent steps change earlier items). `chat` / `events` are live
+  from the device and never cached; the legacy whole-transcript read is passed through.
+- **Offline device:** last cached list, info and pages are served (no running flags); anything never read is the usual "device offline".
+- **Storage:** `CR_DATA_DIR/history/<account>~<device>/` (mode 0600, plain JSON: it contains your chats), capped by `CR_CACHE_MAX_MB`
+  (default 1024, least recently used pages go first). Accounts never share a cache. A device without `watch` is passed through as before.
