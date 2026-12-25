@@ -136,20 +136,48 @@ export function makeScrubber(vault) { // cached per session until the vault chan
 }
 
 // ---------------------------------------------------------------- policy (best effort: redaction is the real defence)
-const SENSITIVE_PATH = /(\.claude-remote\b|vault\.(enc|key)|ctl\.sock|cr-secret\.mjs|Library\/Keychains|login\.keychain|\.keychain-db)/i;
+// The vault directory as a path component (the dot-directory in a home dir; its name comes from DIR above), not any name that merely
+// contains it (a LaunchAgent label, a log file). The secret shim only matters when it is RUN (node ... shim prep|filter); naming or
+// reading its source is harmless. ([.] is a plain dot.)
+const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const SENSITIVE_PATH = new RegExp(`((^|[\\s/"'=:~\`(])${reEsc(path.basename(DIR))}(?![\\w.-])|vault[.](enc|key)|ctl[.]sock|\\b(node|nodejs|bun|deno)\\b[^\\n;&|]*cr-secret[.]mjs|cr-secret[.]mjs["']?\\s+(prep|filter)\\b|Library\\/Keychains|login[.]keychain|[.]keychain-db)`, 'i');
+// Tools that WRITE a file: only the target path is judged, not the text being written (a README or script may mention the vault).
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+// `process.env` used as a whole is a dump, except where it is only handed on to a child process (`{ ...process.env, X: 1 }`,
+// `env: process.env`) on a line that prints nothing. (Best effort: output redaction is the real defence.)
+const PROCESS_ENV_DUMP = { test(cmd) {
+  for (const line of cmd.split('\n')) {
+    if (!/\bprocess\.env\b/.test(line)) continue;
+    const prints = /\bconsole\.|JSON\.stringify|process\.std(out|err)|\bprint|\bwrite/.test(line);
+    const rest = prints ? line : line.replace(/\.\.\.\s*process\.env\b|\benv\s*:\s*process\.env\b/g, '');
+    if (/\bprocess\.env\b(?!\s*[.\[])/.test(rest)) return true;
+  }
+  return false;
+} };
 const DUMP_ENV = [
   /(^|[;&|(`\n])\s*(\/usr\/bin\/)?(env|printenv|set|export|declare|typeset|readonly|local|alias|functions)\s*($|[;&|)`\n])/, // bare: lists everything
   /(^|[;&|(`\n])\s*(\/usr\/bin\/)?env\s+(-0|-u\s*\S+\s*)*($|[;&|)`\n])/, /\bprintenv\b/, /\b(ba|z|da|k|)sh\s+-[a-z]*c\s+["']\s*(env|printenv|set|export|declare|typeset)\s*["';|&]/, /\bcompgen\s+-[a-zA-Z]*[ev]/,
   /\b(export|declare|typeset|readonly)\s+-[a-zA-Z]*p/, /\b(declare|typeset)\s+-[a-zA-Z]*[fx]\s*($|[;&|)`\n])/, /\btype\s+-[a-zA-Z]*f\b/,
   /\/proc\/[^\s]*\/environ/, /\bps\s+[a-zA-Z]*e[a-zA-Z]*(\s|$)/, /\bps\b[^|;&\n]*\s-[a-zA-Z]*E/, /\blaunchctl\s+(getenv|export|print|dumpstate)/,
   /\bsecurity\s+(find|dump|export|list|delete|add)-/,
-  /\bos\.environ\b(?!\s*(\[|\.get\b))/, /\bprocess\.env\b(?!\s*[.\[])/, /\bENV\.(to_h|each|inspect|to_a)\b/, /\bgetenv\s*\(\s*\)/, /\bENVIRON\b(?!\s*\[)/,
+  /\bos\.environ\b(?!\s*(\[|\.get\b))/, PROCESS_ENV_DUMP, /\bENV\.(to_h|each|inspect|to_a)\b/, /\bgetenv\s*\(\s*\)/, /\bENVIRON\b(?!\s*\[)/,
   /\b(gdb|lldb|dtruss|dtrace|strace|ltrace)\b/,
 ];
 const CHAR_TOOLS = /^(rev|fold|od|xxd|hexdump|hd|base32|tr|cut|colrm|split|fmt|expand|dd|cmp|tac|shuf)\b/;
 const PRINTERS = /^(echo|printf|print|cat|builtin|command|tee)\b/;
 const refRe = (n) => new RegExp(`\\$\\{?${n}\\b|\\$\\{[^}]*\\b${n}\\b`);
+// The body of a heredoc that is only DATA (`cat > file <<'EOF'`, `tee file <<EOF`, `cat <<EOF`) is text being written, not code being run, so
+// a note or script that merely mentions the vault or a dump command is not a violation. Bodies fed to an interpreter (python, node, sh, ...)
+// are code and stay in view.
+export function stripDataHeredocs(cmd) {
+  return cmd.replace(/^([^\n]*?)<<-?\s*(['"]?)([A-Za-z_][\w]*)\2([^\n]*)\n([\s\S]*?)\n[ \t]*\3[ \t]*(?=\n|$)/gm, (all, head, _q, tag, tail, body) => {
+    const sink = (head + tail).trim();
+    const dataOnly = /^(cat|tee)\b[^|;&]*$/.test(sink.split(/[;&|]/).pop().trim()) && !/\|\s*\S/.test(tail);
+    return dataOnly ? `${head}<<${tag}${tail}\n${tag}` : all;
+  });
+}
 export function checkBash(cmd, names) {
+  cmd = stripDataHeredocs(cmd);
   if (SENSITIVE_PATH.test(cmd)) return 'It touches the secret vault or keychain, which is off-limits.';
   for (const re of DUMP_ENV) if (re.test(cmd)) return "It would dump the environment or process state, which holds the user's secrets.";
   for (const n of names) {
@@ -167,7 +195,8 @@ export function checkBash(cmd, names) {
 export function checkTool(toolName, input, names) {
   if (toolName === 'Bash') return checkBash(String(input?.command || ''), names);
   if (toolName.startsWith('mcp__crsecrets__')) return null;
-  const blob = JSON.stringify(input || {});
+  const judged = WRITE_TOOLS.has(toolName) ? { file_path: input?.file_path, path: input?.path, notebook_path: input?.notebook_path } : input;
+  const blob = JSON.stringify(judged || {});
   if (SENSITIVE_PATH.test(blob.replace(/\\\//g, '/'))) return 'It touches the secret vault or keychain, which is off-limits.';
   return null;
 }
