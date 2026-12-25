@@ -6,7 +6,7 @@
 //   CR_DEVICES_FILE   JSON { "<id>": "<token>" | { "token": "<token>", "name": "Display name" }, ... }, re-read when it changes: adding
 //                     a device needs no restart, and removing one (or changing its token) drops its connection. Manage it with devices-cli.mjs.
 //   CR_DEVICE_TOKEN   single-device fallback: one more credential, whose device id is `main`
-//   CR_DEFAULT_DEVICE the device used when a request names none (iOS app, plain HTTP routes, old attachment links). Set it whenever
+//   CR_DEFAULT_DEVICE the device used when a request names none (plain HTTP routes, old attachment links). Set it whenever
 //                     there is more than one device. It never falls back: if it is offline, untagged requests get 503. Without it the
 //                     default is the first device to connect after the coordinator started, and it stays that one for the process's
 //                     lifetime (offline included): an untagged request never silently lands on a different computer.

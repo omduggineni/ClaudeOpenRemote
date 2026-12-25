@@ -1,6 +1,6 @@
 // Claude Remote coordinator (federated mode): serves the PWA and the HTTP/WebSocket API, authenticates users, and forwards everything
 // to a device that dials in over wss (see device-main.mjs). It holds no run state and does not load the device core at all.
-//   BRIDGE_TOKEN / bridge/token.txt   what users (PWA, iOS app) present
+//   BRIDGE_TOKEN / bridge/token.txt   what users (the PWA) present
 //   CR_DEVICES_FILE                   per-device credentials (default bridge/devices.json; manage with `node devices-cli.mjs add <id>`):
 //                                     each computer gets its own token, and the token decides which device it is. Re-read on change.
 //   CR_DEVICE_TOKEN                   optional single-device credential (device id `main`), for setups with just one computer

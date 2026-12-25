@@ -291,7 +291,7 @@ function startRun({ prompt, images, cwd, sessionId, model, permissionMode, effor
   if (sessionId && /^[0-9a-f-]{36}$/i.test(sessionId)) args.push('--resume', sessionId);
   const capList = Array.isArray(caps) ? caps : [];
   const id = /^[0-9a-f-]{36}$/i.test(wantId || '') ? wantId.toLowerCase() : crypto.randomUUID();
-  // clients that can show the secret dialog get the request_secret tool + hooks that inject/scrub secrets (iOS app: none of this)
+  // clients that can show the secret dialog get the request_secret tool + hooks that inject/scrub secrets (other HTTP clients: none of this)
   if (capList.includes('secret')) args.push('--settings', JSON.stringify(secretSettings(id)), '--mcp-config', JSON.stringify(secretMcp(id)));
   args.push('--append-system-prompt', BRIDGE_PROMPT + (capList.includes('secret') ? SECRET_PROMPT : ''));
 

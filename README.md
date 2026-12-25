@@ -1,18 +1,18 @@
 # Claude Remote
-Claude Code from your phone, over Tailscale only. An iOS SwiftUI app and an installable PWA, both talking to a small bridge on your Mac that drives the `claude` CLI.
+Claude Code from your phone, over Tailscale only. An installable PWA talking to a small bridge on your Mac that drives the `claude` CLI.
 
 ## Run
 First `npm ci` in this directory (one dependency: `ws`; `run-bridge.sh` does it for you if `node_modules` is missing).
-- `./run-bridge.sh` — listens on the Mac's Tailscale IP (:7878) and prints the token (also in bridge/token.txt). Enough for the iOS app.
+- `./run-bridge.sh` — listens on the Mac's Tailscale IP (:7878) and prints the token (also in bridge/token.txt). (The PWA itself needs `--https`.)
 - `./run-bridge.sh --https` — also runs `tailscale serve` (tailnet-only HTTPS, removed on exit). Required for the PWA to install and for mic/voice in the browser.
 - bridge/folders.json controls the folder picker.
-
-## iOS app
-`cd ios && xcodegen && open ClaudeRemote.xcodeproj`, set your Team, run on the iPhone. Settings: `100.106.35.63:7878` + token.
 
 ## PWA
 Open `https://<mac>.<tailnet>.ts.net` in Safari, enter the token, Share → Add to Home Screen.
 Over plain `http://100.x` it still works as a web app, but without install/service worker/speech.
+
+## Removed: the iOS app
+The SwiftUI iOS app (`ios/`) was deprecated and removed (Dec 2026); the PWA is the only client. It is still in git history (before the commit that removed it) if it is ever needed. The macOS menu-bar helpers in `app/` are unrelated and stay.
 
 ## Features
 - Effort (low … max) + model + permission mode pickers.
@@ -20,11 +20,11 @@ Over plain `http://100.x` it still works as a web app, but without install/servi
 - Voice: mic = dictation; waveform = hands-free voice mode (listen → send on silence → speak the reply → listen; permission prompts can be answered by voice: "allow", "always allow", "deny").
 
 ## Code blocks
-The PWA renders fenced code blocks (``` or ~~~, also indented inside list items) as cards with a language label, a Copy button, and lightweight syntax highlighting (keywords/strings/numbers/comments; diff +/- lines). An unclosed fence while a reply is streaming renders as code right away. Inline `code` supports multi-backtick spans. The iOS app still shows code blocks as plain text.
+The PWA renders fenced code blocks (``` or ~~~, also indented inside list items) as cards with a language label, a Copy button, and lightweight syntax highlighting (keywords/strings/numbers/comments; diff +/- lines). An unclosed fence while a reply is streaming renders as code right away. Inline `code` supports multi-backtick spans.
 
 ## Attachments
 Runs started through the bridge get extra system-prompt context (`BRIDGE_PROMPT` in server.mjs; not added to normal CLI use) telling Claude it can attach files with a line like `[[attachment:/abs/path/file.mp4|Optional caption]]`.
-The PWA renders these as cards: images inline, video/audio/PDF/text in a full-screen viewer, and a download button for everything. `POST /api/attachments` resolves paths (relative ones against the session cwd) into 24h HMAC-signed `/api/file` URLs, so media tags work without the token in the URL; the file route supports Range requests for video seeking. Only types on a safe inline list are shown inline; everything else downloads. Old transcripts re-resolve on open. The iOS app doesn't render these yet (it shows the raw marker line).
+The PWA renders these as cards: images inline, video/audio/PDF/text in a full-screen viewer, and a download button for everything. `POST /api/attachments` resolves paths (relative ones against the session cwd) into 24h HMAC-signed `/api/file` URLs, so media tags work without the token in the URL; the file route supports Range requests for video seeking. Only types on a safe inline list are shown inline; everything else downloads. Old transcripts re-resolve on open.
 
 ## Sessions survive disconnects
 A run lives on the Mac, not in the phone connection. Locking the screen or switching apps only drops the stream; the run keeps going. Clients re-attach automatically (replaying what they missed, including pending approval prompts), and reopening a session that's still running re-attaches to it. Only the Stop button cancels a run. Finished runs stay replayable for 10 minutes.
@@ -34,7 +34,7 @@ Reachable only via Tailscale: bound to the Tailscale IP, peers outside 100.64.0.
 Anyone on your tailnet with the token can run Claude (and shell commands) on the Mac. Use tailnet ACLs to restrict which devices reach this node.
 
 ## Secrets (passwords / API keys)
-Claude can ask for a secret instead of you pasting it into chat. It calls the `request_secret` tool (an MCP server the bridge adds to PWA runs), your phone shows a private dialog (password field, "remember for this session"), and the value goes straight to the bridge. Claude never receives it; afterwards it is an **environment variable in every Bash command of that session** (e.g. `curl -H "Authorization: Bearer $GITHUB_TOKEN" …`). The 🔑 button in the chat header lists the session's secret names (never values) and lets you forget one. Only runs started by clients that declare the `secret` capability get any of this (the PWA does; the iOS app doesn't, so nothing changes there).
+Claude can ask for a secret instead of you pasting it into chat. It calls the `request_secret` tool (an MCP server the bridge adds to PWA runs), your phone shows a private dialog (password field, "remember for this session"), and the value goes straight to the bridge. Claude never receives it; afterwards it is an **environment variable in every Bash command of that session** (e.g. `curl -H "Authorization: Bearer $GITHUB_TOKEN" …`). The 🔑 button in the chat header lists the session's secret names (never values) and lets you forget one. Only runs started by clients that declare the `secret` capability get any of this (the PWA does; other HTTP clients don't, so nothing changes for them).
 
 How it is kept out of the model's reach (all in `bridge/secrets.mjs`, `bridge/cr-secret.mjs`, wired up in `server.mjs`):
 - **Storage**: `~/.claude-remote/vault.enc`, AES-256-GCM, key in the macOS Keychain (`claude-remote-vault`; falls back to `~/.claude-remote/vault.key`). Keyed by session id, so resuming a session brings its secrets back; "remember" unchecked = memory only. Never in `runs/*/log.jsonl`, the transcript, SSE events or bridge logs (the `/api/secret` body is not logged).
@@ -64,7 +64,7 @@ re-attaches to every live runner, replays the log (pending approvals included) a
 
 ## Transports and modes
 **The PWA talks WebSocket**: one multiplexed socket (`/ws`) for every API call and every chat stream, protocol in `web/rpc.mjs` (frames are listed in its header). It is `wss://` whenever the page is `https://` (the normal case via `tailscale serve`); a page opened over plain `http://` (e.g. the Tailscale IP) can only use `ws://`. The credential travels in the WebSocket subprotocol header (`cr.v1`, `cr.auth.<base64url token>`), never in the URL, and is checked before the connection is used; a wrong one is closed with code 4401. Upgrades need the same Tailscale peer as HTTP, and a browser `Origin` must match the `Host`.
-Still plain HTTP, on purpose: the static PWA files, the WebSocket upgrade itself, and `/api/file` signed attachment links (an `<img>`/`<video>` tag cannot load from a socket). The old `/api/*` JSON + SSE routes are also still served (the iOS app uses them); they map onto the same operations (`route()` in `rpc.mjs`).
+Still plain HTTP, on purpose: the static PWA files, the WebSocket upgrade itself, and `/api/file` signed attachment links (an `<img>`/`<video>` tag cannot load from a socket). The old `/api/*` JSON + SSE routes are also still served for scripts and other tools (the iOS app that used them has been removed, so nothing in this repo needs them any more; they are kept for now because `test/regress.mjs` compares against them); they map onto the same operations (`route()` in `rpc.mjs`).
 
 **Three ways to run it** (same code, different wiring):
 - `server.mjs` (what `run-bridge.sh` starts): *standalone*. Device core and coordinator in one process, talking by plain function calls (no socket between them).
@@ -76,7 +76,7 @@ Still plain HTTP, on purpose: the static PWA files, the WebSocket upgrade itself
 ## Several devices
 One coordinator serves any number of computers; the PWA gets a computer picker (next to the folder picker, shown once there is more than one) and every chat is bound to the computer it was started on. Switching computers on the home screen never disturbs a run going on another one.
 - **Credentials are per device, and the token decides the identity.** `node bridge/devices-cli.mjs add <id> [display name]` writes `bridge/devices.json` (`CR_DEVICES_FILE`, mode 0600) and prints the `CR_DEVICE_TOKEN` to give that computer; `list`, `remove <id>` also exist. The coordinator re-reads the file when it changes: a new device can connect without a restart, and a removed one (or one whose token changed) is disconnected within seconds. A device cannot claim another's id. If a second connection arrives with a device's token (a leftover copy, or one token given to two computers) the older one is told close-code 4000 and does **not** reconnect (it logs why and stays idle; runs keep going), so two copies cannot flap against each other. `CR_DEVICE_TOKEN` on the coordinator still works as a single-device credential (id `main`). The coordinator's display name wins over the one the device announces.
-- **Routing.** A request names its device: `device` in the params of a WebSocket request (the coordinator removes it before forwarding), `?device=<id>` or `X-CR-Device` over HTTP, `d=<id>` on `/api/file` links (the coordinator adds it to the URLs in an `attachments` reply when the request named a device; each device signs with its own key, so a link tagged with the wrong device is a 401). Naming none means the *default* device: `CR_DEFAULT_DEVICE` (set it whenever there is more than one computer), else the first device to connect after the coordinator started. The default never moves: while it is away, untagged requests get 503 `default device offline: <id>` rather than landing on another computer. That keeps the iOS app, plain HTTP clients and old links working unchanged, and responses for requests that name no device are byte-identical to before.
+- **Routing.** A request names its device: `device` in the params of a WebSocket request (the coordinator removes it before forwarding), `?device=<id>` or `X-CR-Device` over HTTP, `d=<id>` on `/api/file` links (the coordinator adds it to the URLs in an `attachments` reply when the request named a device; each device signs with its own key, so a link tagged with the wrong device is a 401). Naming none means the *default* device: `CR_DEFAULT_DEVICE` (set it whenever there is more than one computer), else the first device to connect after the coordinator started. The default never moves: while it is away, untagged requests get 503 `default device offline: <id>` rather than landing on another computer. That keeps plain HTTP clients and old links working unchanged, and responses for requests that name no device are byte-identical to before.
 - **`GET /api/devices`** (op `devices`, answered by the coordinator itself): `{ devices: [{ id, name, connected, since? }], default }`. A configured device that is not connected is listed offline; requests to it get 503 `device offline: <id>`, an unknown id gets 404.
 - The coordinator still keeps no state about runs: the client says which device a run is on, for every call (`c.dev` in the PWA). Starting a chat while its computer is away waits for it ("Waiting for …", about 15 s: enough for a coordinator restart) and then reports the error.
 - Standalone mode is one device, `local`, through the same code path.

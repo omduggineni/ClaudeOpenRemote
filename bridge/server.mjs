@@ -1,4 +1,4 @@
-// Claude Remote bridge, standalone mode: exposes the local `claude` CLI to the iOS app / PWA over Tailscale.
+// Claude Remote bridge, standalone mode: exposes the local `claude` CLI to the PWA over Tailscale.
 // One process wiring the two halves together directly (device <-> coordinator are in-process function calls here):
 //   device.mjs       the device core (runs, sessions, secrets, attachments): everything tied to this computer's `claude`
 //   coordinator.mjs  the network side (PWA, auth, WebSocket + HTTP front ends)

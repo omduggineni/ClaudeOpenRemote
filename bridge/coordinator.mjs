@@ -9,7 +9,7 @@
 // Front ends, all onto the same device interface:
 //   WebSocket  /ws      the PWA: one multiplexed socket (web/rpc.mjs protocol); the way the PWA talks
 //   WebSocket  /device  a remote device dialling in (only with a device registry that takes connections)
-//   HTTP       /api/*   JSON + SSE: kept for the iOS app and tools; each route maps to the same op via route()
+//   HTTP       /api/*   JSON + SSE: legacy, kept for scripts and tools (the iOS app that used them is gone); each route maps to the same op via route()
 //   HTTP       /api/file  signed attachment links (an <img>/<video> tag cannot load from a socket), + the static PWA files
 import fs from 'node:fs';
 import path from 'node:path';
