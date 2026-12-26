@@ -203,7 +203,8 @@ test('sessionsAll: every device of the account in one list, tagged, filterable, 
   assert.ok(!JSON.stringify(r).includes('bob'));
   const f = async (o) => (await h.all(R, o)).body.sessions.map((x) => x.id);
   assert.deepEqual(await f({ only: 'srv' }), [uuid(112)]); assert.deepEqual(await f({ cwd: '/work/a' }), [uuid(111), uuid(110)]);
-  assert.deepEqual(await f({ status: 'running' }), [uuid(111)]); assert.deepEqual(await f({ status: 'waiting' }), [uuid(111)]); assert.deepEqual(await f({ status: 'idle' }), [uuid(110), uuid(112)]);
+  assert.deepEqual(await f({ cwd: '/work' }), [uuid(111), uuid(110)]); assert.deepEqual(await f({ cwd: '/wor' }), []);   // a folder includes its subfolders, but is not a prefix of a name
+  assert.deepEqual(await f({ status: 'running' }), [uuid(111), uuid(110), uuid(112)]);                                    // (no status filter any more: ignored)
   assert.deepEqual(await f({ q: 'SERVER' }), [uuid(112)]); assert.deepEqual(await f({ only: 'nope' }), []);
   srv.disconnect();                                                                                    // the server goes away: its sessions stay in the list, marked
   const off = (await h.all(R, {})).body.sessions.find((x) => x.id === uuid(112)); assert.equal(off.offline, true); assert.ok(!off.running);
@@ -329,7 +330,7 @@ test('real devices: one list and full-text search across the account, working wi
   const all = await api(A, '/api/allsessions');                                                          // (the route must not be mistaken for a session id)
   assert.equal(all.status, 200); assert.ok(all.body.sessions.length >= 2); assert.ok(all.body.sessions.every((x) => x.device === 'alpha-mac' && x.title));
   assert.ok(all.body.sessions.some((x) => x.id === SID && x.title === 'hello there'));
-  assert.equal((await api(A, '/api/allsessions?status=running')).body.sessions.length, 0);
+  assert.ok((await api(A, '/api/allsessions?cwd=/proj')).body.sessions.some((x) => x.id === SID));
   assert.equal((await api(A, '/api/allsessions?only=nobody')).body.sessions.length, 0);
   const done = await until(async () => { const r = (await api(A, '/api/search?q=hello')).body; return r.indexing.total && r.indexing.done === r.indexing.total && r; }, 40000);
   assert.ok(done.results.some((x) => x.id === SID && x.device === 'alpha-mac' && x.hits.length && /‹[Hh]ello›/.test(x.hits[0].snippet)), 'search results: ' + JSON.stringify(done));

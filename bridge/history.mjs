@@ -310,7 +310,7 @@ export function createHistory({ dir, maxBytes = 1 << 30, log = console.log, now 
     for (const r of h.q.search.all(match, 600)) {
       const t = byDk.get(r.dk); if (!t || (params.only && t.d.id !== params.only)) continue;
       const m = t.D.meta.get(r.sid), row = t.D.rows.get(r.sid); if (!row) continue;
-      if (params.cwd && m?.cwd !== params.cwd) continue;
+      if (params.cwd && !(m?.cwd === params.cwd || String(m?.cwd || '').startsWith(params.cwd + '/'))) continue;
       const key = r.dk + '|' + r.sid; let e = hits.get(key);
       if (!e) { if (hits.size >= limit) continue; e = { device: t.d.id, deviceName: t.d.name, ...(t.d.connected ? {} : { offline: true }), id: r.sid, title: m?.title || '', cwd: m?.cwd || null, updatedAt: row.updatedAt, hits: [] }; hits.set(key, e); }
       if (e.hits.length < 3) e.hits.push({ idx: r.idx, role: r.role, snippet: r.snip });

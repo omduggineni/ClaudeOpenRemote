@@ -1,5 +1,5 @@
 // App-shell cache only. API traffic (/api/*) and sign-in (/auth/*: the callback page carries the new session) are never cached or intercepted.
-const CACHE = 'claude-remote-v15';
+const CACHE = 'claude-remote-v16';
 const SHELL = ['/', '/app.js', '/rpc.mjs', '/style.css', '/manifest.webmanifest', '/icon-192.png'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => clients.claim())); });

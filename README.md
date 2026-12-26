@@ -109,10 +109,10 @@ The coordinator keeps a cache of each device's session history, so listing sessi
 
 ### One list of every computer, and search across all of them
 
-- **`sessionsAll`** (`GET /api/allsessions`, params `only` = one computer, `cwd`, `status` = running|waiting|idle, `q`, `max`): the sessions of every
+- **`sessionsAll`** (`GET /api/allsessions`, params `only` = one computer, `cwd` = a folder (subfolders count), `q`, `max`): the sessions of every
   computer of the account in one list, each row tagged with `device` / `deviceName` (and `offline` when that computer is away). Up to 300 per
-  computer, 500 in total (`total` says how many matched). The PWA's home screen is this list, with filters for computer, folder and status;
-  `S.dev` is only where a NEW chat starts. Without the history cache (token mode, standalone) it is assembled from each connected computer.
+  computer, 500 in total (`total` says how many matched). The PWA's home screen is this list, narrowed by the two pills at the bottom (computer, folder; they also
+  choose where a NEW chat starts, and "All" only widens the list). Without the history cache (token mode, standalone) it is assembled from each connected computer.
 - **`search`** (`GET /api/search?q=&only=&cwd=&limit=`): full text over the messages of every session on every computer of the account (your
   prompts, Claude's replies and the tool calls; not tool output), grouped by session with the matching message index and a snippet
   (`‹match›`). Words are ANDed and the last one is a prefix; `"quoted phrases"` work; nothing a user types can be a syntax error.
