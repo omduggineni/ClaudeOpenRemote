@@ -136,6 +136,34 @@ function readHead(full, st) {
   }
   return title ? { cwd, title: title.replace(/\s+/g, ' ').slice(0, 120) } : null;
 }
+// Sort key for a session: when its last real message (user/assistant turn) was written, NOT the file's mtime. mtime also moves for
+// metadata appends, title/summary entries, resumes without a message, sync tools, etc., which floated old chats to the top.
+// Reads only the tail of the transcript; cached per file by mtime+size.
+const msgAtCache = new Map();
+function lastMessageAt(full, st) {
+  const key = st.mtimeMs + ':' + st.size, hit = msgAtCache.get(full);
+  if (hit && hit.key === key) return hit.val;
+  let val = null;
+  try {
+    const fd = fs.openSync(full, 'r');
+    try {
+      for (let len = 65536; val == null && len <= 4 * 1024 * 1024; len *= 4) {
+        const n = Math.min(st.size, len), buf = Buffer.alloc(n); fs.readSync(fd, buf, 0, n, st.size - n);
+        const lines = buf.toString('utf8').split('\n'); if (n < st.size) lines.shift(); // first line may be cut
+        for (let i = lines.length - 1; i >= 0; i--) {
+          try { const e = JSON.parse(lines[i]);
+            if ((e.type === 'user' || e.type === 'assistant') && !e.isMeta && e.timestamp) { const t = Date.parse(e.timestamp); if (t) { val = t; break; } }
+          } catch {}
+        }
+        if (n >= st.size) break;
+      }
+    } finally { fs.closeSync(fd); }
+  } catch {}
+  if (val == null) val = st.mtimeMs;
+  val = Math.min(val, st.mtimeMs);
+  msgAtCache.set(full, { key, val }); if (msgAtCache.size > 20000) msgAtCache.delete(msgAtCache.keys().next().value);
+  return val;
+}
 function listSessions() {
   const rows = [];
   if (!fs.existsSync(PROJECTS)) return rows;
@@ -146,7 +174,7 @@ function listSessions() {
       const full = path.join(dir, f); let st;
       try { st = fs.statSync(full); if (st.size < 50) continue; } catch { continue; }
       const h = readHead(full, st); if (!h) continue;
-      rows.push({ id: f.replace('.jsonl', ''), title: h.title, cwd: h.cwd, updatedAt: st.mtimeMs });
+      rows.push({ id: f.replace('.jsonl', ''), title: h.title, cwd: h.cwd, updatedAt: lastMessageAt(full, st) });
     }
   }
   return rows.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100);
@@ -178,7 +206,7 @@ function statusSnapshot() {
       const full = path.join(dir, f), id = f.replace('.jsonl', '');
       let st; try { st = fs.statSync(full); if (st.size < 50) continue; } catch { continue; }
       const r = live.get(id);
-      rows.push({ id, version: sessionVersion(full, id), updatedAt: r ? Math.max(st.mtimeMs, r.activityAt || 0) : st.mtimeMs, running: !!r, waiting: !!r && r.pending.size > 0 });
+      rows.push({ id, version: sessionVersion(full, id), updatedAt: r ? Math.max(lastMessageAt(full, st), r.activityAt || 0) : lastMessageAt(full, st), running: !!r, waiting: !!r && r.pending.size > 0 });
     }
   }
   return rows.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 5000);
