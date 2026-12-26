@@ -14,6 +14,9 @@ const PERMS = { acceptEdits: 'Accept edits', auto: 'Auto', plan: 'Plan mode', de
 const save = (k, v) => { S[k] = v; LS[k] = v; if (k === 'folder' && S.dev) LS['folder:' + S.dev] = v; };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const base = (p) => (p || '').split('/').filter(Boolean).pop() || '/';
+// The home screen lists the sessions of ALL the account's computers (S.all, from /api/allsessions), narrowed by S.filters and the search box;
+// S.dev stays the computer a NEW chat starts on. S.noAll: a server without the unified list (older coordinator): the per-computer list is used.
+Object.assign(S, { filters: { dev: '', cwd: '', st: '' }, all: null, noAll: false, hits: null, indexing: null, noSearch: false });
 const opts = (o, cur) => Object.entries(o).map(([k, v]) => `<option value="${esc(k)}" ${k === cur ? 'selected' : ''}>${esc(v)}</option>`).join('');
 
 // ---------- API
@@ -56,12 +59,16 @@ function selectDevice(id) {
   S.info = null; S.sessions = []; S.online = false; S.cmdsFor = null; S.cmds = null;
   S.folder = (id && LS['folder:' + id]) || (!id && LS.folder) || '';
 }
+async function loadAll() {
+  try { const r = await api('/api/allsessions', undefined, ''); if (Array.isArray(r?.sessions)) { S.all = r.sessions; S.indexing = r.indexing || null; S.noAll = false; } else S.noAll = true; } catch {} // (link down: keep what we have)
+}
 async function refresh() {
   await refreshDevices();
-  const dev = S.dev;
+  const all = loadAll(), dev = S.dev;
   try { const [i, s] = await Promise.all([api('/api/info'), api('/api/sessions')]); if (dev !== S.dev) return; S.info = i; S.sessions = s; S.online = !S.devices.length || devOn(dev); // (the user may have switched computers meanwhile; a coordinator that caches history answers for an offline computer too: shown as offline)
     if (!S.folder || !i.folders.includes(S.folder)) save('folder', i.folders[0] || ''); }
   catch { if (dev === S.dev) S.online = false; }
+  await all;
   if (!S.chat && S.token) renderHome();
 }
 
@@ -340,18 +347,71 @@ function updateSlash(ta, grow) {
   bar.onclick = (e) => { const b = e.target.closest('button'); if (b) { ta.value = '/' + b.dataset.c + ' '; grow(); bar.hidden = true; ta.focus(); } };
 }
 
-const sessLabel = () => { const n = (S.devices.length > 1 && devName(S.dev)) || S.info?.name; return `Sessions${n ? ` (${esc(n)})` : ''}${S.online ? '' : ' · offline'}`; };
-function sessionsHTML() {
-  const list = S.sessions.filter((s) => !S.query || s.title.toLowerCase().includes(S.query.toLowerCase()));
-  return list.map((s) => `<button class="sess ${s.running ? 'live' : ''}" data-id="${esc(s.id)}" data-cwd="${esc(s.cwd || '')}"><b>${s.running ? `<i class="live-dot ${s.waiting ? 'wait' : ''}"></i>` : ''}${esc(s.title)}</b><small>${s.running ? `<span class="live-tag ${s.waiting ? 'wait' : ''}">${s.waiting ? 'Needs approval' : 'Running'}</span> · ` : ''}${esc(base(s.cwd))} · ${new Date(s.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</small></button>`).join('') || '<div class="label">No sessions yet</div>';
+const unified = () => !S.noAll && Array.isArray(S.all);
+const sessLabel = () => {
+  if (unified()) return `Sessions${S.devices.length > 1 ? ` (${S.devices.length} computers)` : S.info?.name ? ` (${esc(S.info.name)})` : ''}${S.online ? '' : ` · ${esc(devName(S.dev) || 'computer')} offline`}`;
+  const n = (S.devices.length > 1 && devName(S.dev)) || S.info?.name; return `Sessions${n ? ` (${esc(n)})` : ''}${S.online ? '' : ' · offline'}`;
+};
+const rowMatches = (s) => (!S.filters.dev || s.device === S.filters.dev) && (!S.filters.cwd || s.cwd === S.filters.cwd)
+  && (!S.filters.st || (S.filters.st === 'run' ? s.running : S.filters.st === 'wait' ? s.waiting : true)) && (!S.query || s.title.toLowerCase().includes(S.query.toLowerCase()));
+function rowHTML(s) {
+  const tag = S.devices.length > 1 && (s.deviceName || devName(s.device)) ? `<span class="devtag-i">${esc(s.deviceName || devName(s.device))}</span> · ` : '';
+  return `<button class="sess ${s.running ? 'live' : ''} ${s.offline ? 'off' : ''}" data-id="${esc(s.id)}" data-cwd="${esc(s.cwd || '')}" data-dev="${esc(s.device || '')}"><b>${s.running ? `<i class="live-dot ${s.waiting ? 'wait' : ''}"></i>` : ''}${esc(s.title)}</b><small>${s.running ? `<span class="live-tag ${s.waiting ? 'wait' : ''}">${s.waiting ? 'Needs approval' : 'Running'}</span> · ` : ''}${tag}${esc(base(s.cwd))} · ${new Date(s.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</small></button>`;
 }
-function wireSessions() { document.querySelectorAll('.sess').forEach((b) => (b.onclick = () => openChat(b.dataset.id, b.dataset.cwd || S.folder))); }
+function sessionsHTML() {
+  const rows = unified() ? S.all.filter(rowMatches) : S.sessions.filter((s) => !S.query || s.title.toLowerCase().includes(S.query.toLowerCase())).map((s) => ({ ...s, device: S.dev }));
+  return rows.map(rowHTML).join('') || `<div class="label">${S.all?.length && unified() ? 'No sessions match' : 'No sessions yet'}</div>`;
+}
+function filtersInner() {
+  if (!unified()) return '';
+  const dirs = [...new Map(S.all.filter((s) => s.cwd).map((s) => [s.cwd, base(s.cwd)]))].sort((x, y) => x[1].localeCompare(y[1]));
+  const chev = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>';
+  const chip = (id, label, opts, cur) => `<label class="chip ${cur ? 'on' : ''}"><span>${esc((opts.find(([v]) => v === cur) || opts[0])[1])}</span>${chev}<select id="${id}" aria-label="${label}">${opts.map(([v, t]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
+  const any = S.filters.dev || S.filters.cwd || S.filters.st;
+  return (S.devices.length > 1 ? chip('f-dev', 'Computer', [['', 'All computers'], ...S.devices.map((d) => [d.id, d.name + (d.connected ? '' : ' (offline)')])], S.filters.dev) : '')
+    + (dirs.length > 1 ? chip('f-cwd', 'Folder', [['', 'All folders'], ...dirs], S.filters.cwd) : '')
+    + chip('f-st', 'Status', [['', 'Any status'], ['run', 'Running'], ['wait', 'Needs approval']], S.filters.st)
+    + (any ? '<button class="chip clear" id="f-clear" type="button">Clear</button>' : '');
+}
+const mark = (t) => esc(t).replace(/‹/g, '<mark>').replace(/›/g, '</mark>');
+function hitsHTML() {
+  if (!S.hits || (S.query || '').trim().length < 2) return '';
+  const note = S.indexing && S.indexing.total && S.indexing.done < S.indexing.total ? `<div class="note">Indexing history… ${S.indexing.done}/${S.indexing.total} chats searchable</div>` : '';
+  const rows = S.hits.map((h) => `<button class="sess hit ${h.offline ? 'off' : ''}" data-id="${esc(h.id)}" data-cwd="${esc(h.cwd || '')}" data-dev="${esc(h.device)}"><b>${esc(h.title)}</b>`
+    + h.hits.map((x) => `<small class="snip">${x.role === 'user' ? 'You' : x.role === 'tool' ? 'Tool' : 'Claude'}: ${mark(x.snippet)}</small>`).join('')
+    + `<small>${S.devices.length > 1 ? `<span class="devtag-i">${esc(h.deviceName)}</span> · ` : ''}${esc(base(h.cwd))} · ${new Date(h.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</small></button>`).join('');
+  return `<div class="label">Matches in chats</div>${note}${rows || '<div class="note">Nothing found in any chat</div>'}`;
+}
+function wireSessions() { document.querySelectorAll('.sess').forEach((b) => (b.onclick = () => openChat(b.dataset.id, b.dataset.cwd || S.folder, undefined, b.dataset.dev || undefined))); }
+let searchTimer = null, searchSeq = 0;
+function onSearchInput(v) {
+  S.query = v; document.getElementById('sessions').innerHTML = sessionsHTML(); renderHits(); wireSessions();
+  clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 300);
+}
+async function runSearch() {
+  const q = (S.query || '').trim(), seq = ++searchSeq;
+  if (q.length < 2 || S.noSearch) { S.hits = null; return renderHits(); }
+  try {
+    const r = await api(`/api/search?q=${encodeURIComponent(q)}${S.filters.dev ? `&only=${encodeURIComponent(S.filters.dev)}` : ''}${S.filters.cwd ? `&cwd=${encodeURIComponent(S.filters.cwd)}` : ''}`, undefined, '');
+    if (seq !== searchSeq) return;
+    if (!Array.isArray(r?.results)) { S.noSearch = true; S.hits = null; } else { S.hits = r.results; S.indexing = r.indexing || S.indexing; }
+  } catch { return; }
+  renderHits();
+}
+function renderHits() { const el = document.getElementById('hits'); if (el) { el.innerHTML = hitsHTML(); wireSessions(); } }
+function wireFilters() {
+  const fl = document.getElementById('filters'); if (!fl) return;
+  const apply = () => { document.getElementById('sessions').innerHTML = sessionsHTML(); wireSessions(); syncFilters(); if (S.query) runSearch(); };
+  fl.onchange = (e) => { const k = { 'f-dev': 'dev', 'f-cwd': 'cwd', 'f-st': 'st' }[e.target.id]; if (!k) return; S.filters[k] = e.target.value; apply(); };
+  fl.onclick = (e) => { if (e.target.closest('#f-clear')) { S.filters = { dev: '', cwd: '', st: '' }; apply(); } };
+}
+function syncFilters() { const fl = document.getElementById('filters'), html = filtersInner(); if (fl && fl.innerHTML !== html) { fl.innerHTML = html; wireFilters(); } }
 
 // Only the parts that changed are updated, so the composer (text, focus, keyboard) is never torn down by background refreshes.
 function renderHome() { return document.getElementById('sessions') && !S.chat ? updateHome() : buildHome(); }
 function updateHome() {
   document.getElementById('sesslabel').innerHTML = sessLabel();
-  document.getElementById('sessions').innerHTML = sessionsHTML(); wireSessions();
+  document.getElementById('sessions').innerHTML = sessionsHTML(); syncFilters(); renderHits(); wireSessions();
   document.querySelectorAll('.pills .dot').forEach((d) => d.classList.toggle('on', S.online));
   // the composer is built before /api/info arrives; fill in the folder list once it has
   const fs = document.getElementById('folder'), opts = folderOptions(); if (fs && fs.innerHTML !== opts) fs.innerHTML = opts;
@@ -363,15 +423,18 @@ function buildHome() {
   const draft = document.getElementById('prompt')?.value || '';
   $app.innerHTML = `<div class="screen">
     <div class="header"><button class="circle" id="refresh" title="Refresh"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg></button>
-      <div class="pillbar">${S.searching ? `<input id="q" placeholder="Search sessions" value="${esc(S.query)}">` : `<button class="ic" id="srch" aria-label="Search"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></button>`}<button class="dots" id="menu" aria-label="${S.searching ? 'Close search' : 'Sign out'}">${S.searching ? '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>' : '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>'}</button></div></div>
+      <div class="pillbar">${S.searching ? `<input id="q" placeholder="Search sessions and chats" value="${esc(S.query)}">` : `<button class="ic" id="srch" aria-label="Search"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></button>`}<button class="dots" id="menu" aria-label="${S.searching ? 'Close search' : 'Sign out'}">${S.searching ? '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>' : '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>'}</button></div></div>
     <div class="scroll"><h1>Code</h1>
       <div class="label" id="sesslabel">${sessLabel()}</div>
+      <div class="filters" id="filters">${filtersInner()}</div>
       <div id="sessions">${sessionsHTML()}</div>
+      <div id="hits">${hitsHTML()}</div>
     </div>${composerHTML('prompt', 'Start a coding session', true)}</div>`;
   document.getElementById('refresh').onclick = refresh;
   const srch = document.getElementById('srch'); if (srch) srch.onclick = () => { S.searching = true; buildHome(); document.getElementById('q').focus(); };
-  const q = document.getElementById('q'); if (q) q.oninput = (e) => { S.query = e.target.value; document.getElementById('sessions').innerHTML = sessionsHTML(); wireSessions(); };
-  document.getElementById('menu').onclick = () => { if (S.searching) { S.searching = false; S.query = ''; buildHome(); } else if (confirm('Sign out and forget token?')) { fetch('/auth/logout', { method: 'POST', headers: { authorization: `Bearer ${S.token}` } }).catch(() => {}); delete LS.token; S.token = ''; render(); } };
+  const q = document.getElementById('q'); if (q) q.oninput = (e) => onSearchInput(e.target.value);
+  wireFilters();
+  document.getElementById('menu').onclick = () => { if (S.searching) { S.searching = false; S.query = ''; S.hits = null; buildHome(); } else if (confirm('Sign out and forget token?')) { fetch('/auth/logout', { method: 'POST', headers: { authorization: `Bearer ${S.token}` } }).catch(() => {}); delete LS.token; S.token = ''; render(); } };
   wireSessions();
   wireComposer('prompt', (t) => openChat(null, S.folder, t));
   if (draft) { const ta = document.getElementById('prompt'); ta.value = draft; ta.dispatchEvent(new Event('input')); }
@@ -411,9 +474,9 @@ function setToolResult(c, parent, id, res, err) {
   const x = list?.findLast((y) => y.id === id); if (x) { x.res = res; x.err = err; }
 }
 
-async function openChat(sessionId, cwd, initial) {
+async function openChat(sessionId, cwd, initial, dev) { // `dev`: the computer the session is on (a row of the all-computers list); default the home screen's
   if (!S.dev && !S.devices.length) await refreshDevices(); // pin the chat to a computer now: its calls must not follow a default that can change
-  const c = (S.chat = { dev: S.dev, sessionId, cwd, msgs: [], running: false, pending: [], questions: [], error: null, lastSeq: 0, reqId: null });
+  const c = (S.chat = { dev: dev || S.dev, sessionId, cwd, msgs: [], running: false, pending: [], questions: [], error: null, lastSeq: 0, reqId: null });
   renderChat();
   if (sessionId) {
     try {
@@ -623,7 +686,7 @@ async function consume(r, c) {
   for await (const e of r.events || []) spoken += onEvent(e, c); // (no events: refused with some other status; the loop in streamRun retries)
   return spoken;
 }
-const refreshQuiet = () => { const dev = S.dev; return api('/api/sessions').then((s) => { if (dev === S.dev) S.sessions = s; }).catch(() => {}); };
+const refreshQuiet = () => { const dev = S.dev; return Promise.all([api('/api/sessions').then((s) => { if (dev === S.dev) S.sessions = s; }).catch(() => {}), loadAll()]); };
 
 function onEvent(e, c) {
   let text = '';

@@ -26,6 +26,7 @@ import { acceptWs } from './wsserver.mjs';
 import { singleDevice } from './devices.mjs';
 import { ID_RE } from './devices.mjs';
 import { slugId } from './accounts.mjs';
+import { allFromDevices } from './sessions-merge.mjs';
 
 const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const readBody = (req) => new Promise((r) => { let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => r(b ? JSON.parse(b) : {})); });
@@ -89,6 +90,9 @@ export function createCoordinator({ device = null, devices = null, token = null,
   const tagLinks = (R, r, id) => { if (id && r.status === 200 && Array.isArray(r.body)) { const d = R.key ? R.key(id) : id; for (const it of r.body) if (typeof it?.url === 'string') it.url += `&d=${encodeURIComponent(d)}`; } return r; };
   const callOn = async (R, id, op, params, opts) => {
     if (op === 'devices') return { status: 200, body: { devices: R.list(), default: R.defaultId } };
+    // One list of every session on every device of the caller's account, and full-text search over all of them. Answered here, never by one device.
+    if (op === 'sessionsAll') return history ? history.all(R, params || {}) : allFromDevices(R, params || {}, opts);
+    if (op === 'search') return history ? history.search(R, params || {}) : { status: 404, body: { error: 'search needs the history cache (OIDC mode)' } };
     if (history) { const cached = await history.handle(R, id, op, params, opts); if (cached) return cached; } // OIDC mode: list / chat pages from the cache (history.mjs)
     return tagLinks(R, await R.resolve(id).call(op, params, opts), op === 'attachments' ? id : undefined);
   };

@@ -101,5 +101,22 @@ The coordinator keeps a cache of each device's session history, so listing sessi
   unchanged, refetched on any change (never merged: tool results and subagent steps change earlier items). `chat` / `events` are live
   from the device and never cached; the legacy whole-transcript read is passed through.
 - **Offline device:** last cached list, info and pages are served (no running flags); anything never read is the usual "device offline".
-- **Storage:** `CR_DATA_DIR/history/<account>~<device>/` (mode 0600, plain JSON: it contains your chats), capped by `CR_CACHE_MAX_MB`
-  (default 1024, least recently used pages go first). Accounts never share a cache. A device without `watch` is passed through as before.
+- **Storage:** one SQLite database per account, `CR_DATA_DIR/history/<account>.db` (`node:sqlite`, WAL, mode 0600; unencrypted: it contains
+  your chats). Tables `device`, `session` (the persisted list) and `page` (cached pages), with a per-account byte budget `CR_CACHE_MAX_MB`
+  (default 1024; least recently used pages go first). FTS5 is available for a future search. Accounts never share a database. The first
+  version's per-device JSON files are deleted on start (it is only a cache). Needs Node 24 (the coordinator image uses it). A device without
+  `watch` is passed through as before.
+
+### One list of every computer, and search across all of them
+
+- **`sessionsAll`** (`GET /api/allsessions`, params `only` = one computer, `cwd`, `status` = running|waiting|idle, `q`, `max`): the sessions of every
+  computer of the account in one list, each row tagged with `device` / `deviceName` (and `offline` when that computer is away). Up to 300 per
+  computer, 500 in total (`total` says how many matched). The PWA's home screen is this list, with filters for computer, folder and status;
+  `S.dev` is only where a NEW chat starts. Without the history cache (token mode, standalone) it is assembled from each connected computer.
+- **`search`** (`GET /api/search?q=&only=&cwd=&limit=`): full text over the messages of every session on every computer of the account (your
+  prompts, Claude's replies and the tool calls; not tool output), grouped by session with the matching message index and a snippet
+  (`‹match›`). Words are ANDed and the last one is a prefix; `"quoted phrases"` work; nothing a user types can be a syntax error.
+- **The index** is SQLite FTS5 in the account's database. It is filled in the background from each computer's own (secret-masked) `session` pages:
+  one session at a time, only sessions that are not running and have been quiet for 15 s, re-indexed whenever the session's version changes, and
+  forgotten when the session is deleted. A computer that is offline stays searchable. `indexing: { done, total }` reports progress.
+  It holds the text of EVERY session (not only the ones you opened) and is not subject to `CR_CACHE_MAX_MB`; one session contributes at most 2 MB.

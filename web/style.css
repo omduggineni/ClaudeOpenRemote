@@ -192,3 +192,20 @@ h1{font-size:34px;margin:12px 0 30px}
 /* device (computer) picker */
 .devdot{width:9px;height:9px;border-radius:50%;background:#888;flex:none}.devdot.on{background:var(--green)}
 .chat-head b small.devtag{display:block;font-weight:400;font-size:12px;color:var(--sec);line-height:1.1}
+
+/* all-computers list: filters, device tag in a row, offline rows, search hits */
+/* filters: ONE row of chips that scrolls sideways (never wraps); each chip shows its current choice, a transparent native <select> on top opens the picker */
+.filters{display:flex;flex-wrap:nowrap;gap:8px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;margin:0 -20px 12px;padding:0 20px 2px}
+.filters::-webkit-scrollbar{display:none}
+.filters:empty{display:none}
+.chip{position:relative;flex:none;display:inline-flex;align-items:center;gap:6px;max-width:210px;min-height:36px;padding:0 12px 0 14px;border-radius:30px;background:var(--pill);border:1px solid var(--stroke);color:var(--sec);font-size:14px;white-space:nowrap;-webkit-tap-highlight-color:transparent}
+.chip span{overflow:hidden;text-overflow:ellipsis}
+.chip svg{flex:none;opacity:.7}
+.chip select{position:absolute;inset:0;width:100%;height:100%;opacity:0;font-size:16px;cursor:pointer;appearance:none;-webkit-appearance:none}
+.chip.on{color:#fff;border-color:rgba(255,255,255,.45);background:rgba(255,255,255,.12)}
+.chip.clear{padding:0 14px;color:#fff}
+.devtag-i{color:var(--text,#fff);opacity:.85}
+.sess.off{opacity:.55}
+.hit .snip{display:block;margin-top:3px;color:var(--text,#fff);opacity:.8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hit mark{background:#f5a62366;color:inherit;border-radius:3px;padding:0 1px}
+#hits .note{color:var(--sec);font-size:14px;margin:0 0 8px}

@@ -149,6 +149,18 @@ test('accounts are isolated: another account, or an id this account does not kno
   assert.equal(await h.handle(alice, 'desktop', 'sessions', {}), null);                                  // a device alice does not have: the normal path (404)
   assert.equal(await h.handle(alice, 'desktop', 'session', { id: a, limit: '60' }), null);
   assert.equal((await h.handle(alice, 'laptop', 'session', { id: a, limit: '60' })).status, 200);
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.db')).sort(), ['alice.db', 'bob.db']);   // one database file per account
+});
+
+test('storage: one private database file per account; the first version\'s file cache is removed', async () => {
+  const dir = path.join(TMP, 'legacy'); fs.mkdirSync(path.join(dir, 'oldowner~dev', 'pages'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'oldowner~dev', 'state.json'), '{}'); fs.writeFileSync(path.join(dir, 'oldowner~dev', 'pages', 'x.json'), '{}');
+  const d = fakeDevice(), R = d.scope('owner1'), h = createHistory({ dir, log: () => {}, snapshotWaitMs: 300 }); d.add(uuid(90), 'chat', items(3));
+  assert.ok(!fs.existsSync(path.join(dir, 'oldowner~dev')));                                              // dropped: it was only a cache
+  await get(h, R, 'sessions'); await get(h, R, 'session', { id: uuid(90), limit: '60' }); await sleep(700);
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => !f.endsWith('-wal') && !f.endsWith('-shm')), ['owner1.db']);
+  for (const f of walk(dir)) assert.equal(fs.statSync(f).mode & 0o077, 0, `${f} is private`);
+  assert.equal(h.size().pages, 1);
 });
 
 test('a device without watch support is passed through, and the cache stays within its byte budget', async () => {
@@ -156,7 +168,84 @@ test('a device without watch support is passed through, and the cache stays with
   for (const op of ['sessions', 'status', 'session']) assert.equal(await get(h, R, op, { id, limit: '10' }), null, op);
   const d = fakeDevice(), small = H({ maxBytes: 6000 }), R2 = d.scope(); await get(small, R2, 'sessions');
   for (let i = 0; i < 12; i++) { const s = uuid(60 + i); d.add(s, 't' + i, items(40, 'long text '.repeat(10))); d.emit({ kind: 'delta', at: 1, changed: [d.rows.get(s)], removed: [] }); await get(small, R2, 'session', { id: s, limit: '60' }); }
-  const dir = [...walk(TMP)].filter((f) => f.includes('pages')); assert.ok(dir.length < 12, `evicted old pages (${dir.length} left)`);
+  const sz = small.size(); assert.ok(sz.pages > 0 && sz.pages < 12, `evicted old pages (${sz.pages} left)`); assert.ok(sz.bytes <= 6000, `within the budget (${sz.bytes} bytes)`);
+});
+
+// ------------------------------------------------------------------ part 1b: one list of every device, and full-text search
+// An account with several fake devices: { id: fakeDevice }. `connected` follows each device's online flag.
+const multi = (owner, devices) => ({
+  list: () => Object.entries(devices).map(([id, d]) => ({ id, name: 'Name of ' + id, connected: d.online })),
+  knows: (id) => id in devices, key: (id) => `${owner}~${id}`, defaultId: Object.keys(devices)[0],
+  resolve: (id) => devices[id].scope(owner, [id]).resolve(id),
+});
+const textItems = (...texts) => texts.map((t, i) => (i % 2 ? { role: 'assistant', text: t } : { role: 'user', text: t }));
+const indexedAll = async (h, R, ms = 6000) => { const t0 = Date.now(); for (;;) { const r = await h.all(R, {}); const p = r.body.indexing; if (p.total && p.done === p.total) return p; if (Date.now() - t0 > ms) throw new Error('index did not finish ' + JSON.stringify(p)); await sleep(60); } };
+const HS = (extra = {}) => H({ quietMs: 0, indexEveryMs: 40, ...extra });
+
+test('the query a user types can never be an FTS syntax error', async () => {
+  const d = fakeDevice(), h = HS(), R = multi('alice', { dev: d }); d.add(uuid(100), 'chat', textItems('hello world', 'docker-compose build')); await h.all(R, {});
+  for (const q of ['', '   ', '"', '""', 'foo-bar', 'a:b', '(x', 'x)', 'NEAR(a b)', 'a OR b', 'AND', 'x*', '*', '"exact phrase" tail', '日本語', "it's", 'a"b', '^x', 'col:val', '{x}', '-', '+', '\\', 'a'.repeat(5000), '\u0000 x'])
+    assert.equal((await h.search(R, { q })).status, 200, `query ${JSON.stringify(q).slice(0, 40)}`);
+  assert.equal(h.ftsQuery('docker-compose build'), '"docker-compose" "build"*');
+  assert.equal(h.ftsQuery('"exact phrase" tail'), '"exact phrase" "tail"*');
+  assert.equal(h.ftsQuery('   '), null); assert.equal(h.ftsQuery('---'), null);
+});
+
+test('sessionsAll: every device of the account in one list, tagged, filterable, offline devices included', async () => {
+  const mac = fakeDevice(), srv = fakeDevice(), other = fakeDevice(), h = HS(), R = multi('alice', { mac, srv }), Rb = multi('bob', { laptop: other });
+  mac.cwd = '/work/a'; srv.cwd = '/srv/b';
+  mac.add(uuid(110), 'mac chat one', textItems('x'), 3000); mac.add(uuid(111), 'mac chat two', textItems('x'), 1000);
+  srv.add(uuid(112), 'server chat', textItems('x'), 2000); other.add(uuid(113), 'bobs private chat', textItems('x'), 9000);
+  mac.rows.get(uuid(111)).running = true; mac.rows.get(uuid(111)).waiting = true;
+  const r = (await h.all(R, {})).body;
+  assert.deepEqual(r.sessions.map((x) => x.id), [uuid(111), uuid(110), uuid(112)]);                    // running first, then newest, from BOTH devices
+  assert.deepEqual(r.sessions.map((x) => x.device), ['mac', 'mac', 'srv']); assert.equal(r.sessions[2].deviceName, 'Name of srv'); assert.equal(r.total, 3);
+  assert.ok(!JSON.stringify(r).includes('bob'));
+  const f = async (o) => (await h.all(R, o)).body.sessions.map((x) => x.id);
+  assert.deepEqual(await f({ only: 'srv' }), [uuid(112)]); assert.deepEqual(await f({ cwd: '/work/a' }), [uuid(111), uuid(110)]);
+  assert.deepEqual(await f({ status: 'running' }), [uuid(111)]); assert.deepEqual(await f({ status: 'waiting' }), [uuid(111)]); assert.deepEqual(await f({ status: 'idle' }), [uuid(110), uuid(112)]);
+  assert.deepEqual(await f({ q: 'SERVER' }), [uuid(112)]); assert.deepEqual(await f({ only: 'nope' }), []);
+  srv.disconnect();                                                                                    // the server goes away: its sessions stay in the list, marked
+  const off = (await h.all(R, {})).body.sessions.find((x) => x.id === uuid(112)); assert.equal(off.offline, true); assert.ok(!off.running);
+  assert.deepEqual((await h.all(Rb, {})).body.sessions.map((x) => x.id), [uuid(113)]);                  // bob has his own
+});
+
+test('search: full text over every device, found while a device is offline, re-indexed on change, forgotten on delete, never across accounts', async () => {
+  const mac = fakeDevice(), srv = fakeDevice(), other = fakeDevice(), h = HS(), R = multi('alice', { mac, srv }), Rb = multi('bob', { laptop: other });
+  mac.add(uuid(120), 'plan the migration', textItems('plan the migration', 'We should use SQLite with write-ahead logging.', 'and tailscale serve?', 'Yes: tailscale serve works.'), 3000);
+  mac.items.get(uuid(120)).push({ role: 'tool_use', id: 't1', name: 'Bash', input: 'docker compose build clauderemote', result: 'ignored output text zebra' });
+  srv.add(uuid(121), 'server cleanup', textItems('clean the nix store', 'ran nix-collect-garbage on omscloset'), 2000);
+  other.add(uuid(122), 'bobs notes', textItems('my secret recipe for pancakes', 'ok'), 1000);
+  const p = await indexedAll(h, R); assert.equal(p.total, 2); await indexedAll(h, Rb);
+  const s1 = (await h.search(R, { q: 'sqlite' })).body;
+  assert.equal(s1.results.length, 1); assert.equal(s1.results[0].id, uuid(120)); assert.equal(s1.results[0].device, 'mac'); assert.equal(s1.results[0].title, 'plan the migration');
+  assert.equal(s1.results[0].hits[0].role, 'assistant'); assert.equal(s1.results[0].hits[0].idx, 1); assert.match(s1.results[0].hits[0].snippet, /‹SQLite›/);   // the hit says WHERE (message index) and shows it
+  assert.equal(s1.indexing.done, 2);
+  assert.equal((await h.search(R, { q: 'docker compose' })).body.results[0].hits[0].role, 'tool');       // tool calls are searchable ...
+  assert.equal((await h.search(R, { q: 'zebra' })).body.results.length, 0);                              // ... their (bulky) output is not
+  assert.equal((await h.search(R, { q: 'garbage nix' })).body.results[0].device, 'srv');               // all words must match, from the OTHER device
+  assert.equal((await h.search(R, { q: 'tailsc' })).body.results[0].id, uuid(120));                       // the last word is a prefix
+  assert.deepEqual((await h.search(R, { q: 'tailscale', only: 'srv' })).body.results, []);
+  assert.deepEqual((await h.search(R, { q: 'pancakes' })).body.results, []);                              // bob's text is not alice's to find
+  assert.equal((await h.search(Rb, { q: 'pancakes' })).body.results[0].device, 'laptop');
+  assert.deepEqual((await h.search(Rb, { q: 'sqlite' })).body.results, []);
+  srv.disconnect();
+  const off = (await h.search(R, { q: 'garbage' })).body.results[0]; assert.equal(off.device, 'srv'); assert.equal(off.offline, true);    // offline devices stay searchable
+  // the chat changes: old text goes, new text arrives (re-indexed because its version changed)
+  mac.change(uuid(120), textItems('plan the migration', 'We should use PostgreSQL instead.'));
+  for (let i = 0; i < 100 && !(await h.search(R, { q: 'postgresql' })).body.results.length; i++) await sleep(60);
+  assert.equal((await h.search(R, { q: 'postgresql' })).body.results.length, 1); assert.equal((await h.search(R, { q: 'sqlite' })).body.results.length, 0);
+  // a RUNNING chat is not indexed while it runs (its version changes every moment) and is once it stops
+  mac.add(uuid(123), 'live chat', textItems('building the quasar widget', 'done'), 4000); mac.rows.get(uuid(123)).running = true; mac.emit({ kind: 'delta', at: 1, changed: [mac.rows.get(uuid(123))], removed: [] });
+  await sleep(400); assert.equal((await h.search(R, { q: 'quasar' })).body.results.length, 0);
+  mac.change(uuid(123), mac.items.get(uuid(123)), { running: false });
+  for (let i = 0; i < 100 && !(await h.search(R, { q: 'quasar' })).body.results.length; i++) await sleep(60);
+  assert.equal((await h.search(R, { q: 'quasar' })).body.results.length, 1);
+  // deleted on the device: gone from the results
+  const before = h.size().messages;
+  mac.remove(uuid(123)); await sleep(900);
+  assert.equal((await h.search(R, { q: 'quasar' })).body.results.length, 0);
+  assert.ok(h.size().messages > 0 && h.size().messages < before, `the deleted session's text is removed from the index too (${before} -> ${h.size().messages})`);
 });
 
 // ------------------------------------------------------------------ part 2: real processes
@@ -233,4 +322,30 @@ test('real accounts: bob never gets alice\'s cached history, online or not', asy
   assert.equal((await api(B, `/api/sessions/${SID}?limit=20`)).status === 200, false);
   assert.equal((await api(B, '/api/sessions?device=bobs-laptop')).status, 404);
   assert.ok((await api(A, '/api/sessions')).body.some((s) => s.id === SID));                              // and alice is unaffected
+});
+
+test('real devices: one list and full-text search across the account, working with a device offline, nothing of the other account', async () => {
+  await online(A, 'alpha-mac');                                                                          // (alice's device from the previous test is still running)
+  const all = await api(A, '/api/allsessions');                                                          // (the route must not be mistaken for a session id)
+  assert.equal(all.status, 200); assert.ok(all.body.sessions.length >= 2); assert.ok(all.body.sessions.every((x) => x.device === 'alpha-mac' && x.title));
+  assert.ok(all.body.sessions.some((x) => x.id === SID && x.title === 'hello there'));
+  assert.equal((await api(A, '/api/allsessions?status=running')).body.sessions.length, 0);
+  assert.equal((await api(A, '/api/allsessions?only=nobody')).body.sessions.length, 0);
+  const done = await until(async () => { const r = (await api(A, '/api/search?q=hello')).body; return r.indexing.total && r.indexing.done === r.indexing.total && r; }, 40000);
+  assert.ok(done.results.some((x) => x.id === SID && x.device === 'alpha-mac' && x.hits.length && /‹[Hh]ello›/.test(x.hits[0].snippet)), 'search results: ' + JSON.stringify(done));
+  assert.equal((await api(A, '/api/search?q=' + encodeURIComponent('"(:*-^ OR '))).status, 200);          // no query can break it
+  assert.equal((await api(A, '/api/search?q=')).body.results.length, 0);
+  dev.kill('SIGTERM'); await sleep(900);                                                                  // the device goes away
+  const offSearch = (await api(A, '/api/search?q=hello')).body; assert.ok(offSearch.results.some((x) => x.id === SID && x.offline === true), 'offline search: ' + JSON.stringify(offSearch) + ' devices ' + JSON.stringify((await api(A, '/api/devices')).body));
+  assert.ok((await api(A, '/api/allsessions')).body.sessions.some((x) => x.id === SID && x.offline === true));
+  // bob: his own device (same node name as alice's) sees only his own
+  const B = await login(IDENTITIES.bobsame);
+  const bobHome2 = path.join(WORK, 'home-hbob2'); fs.mkdirSync(path.join(bobHome2, '.claude', 'projects', '-b'), { recursive: true });
+  fs.writeFileSync(path.join(bobHome2, '.claude', 'projects', '-b', uuid(81) + '.jsonl'), JSON.stringify({ type: 'user', cwd: '/bob', message: { content: 'pancakes for bob only' } }) + '\n');
+  const bd = startDevice(IDENTITIES.bobsame, bobHome2, 'bob2'); await online(B, 'alpha-mac');
+  await until(async () => (await api(B, '/api/search?q=pancakes')).body.results.length, 40000);
+  assert.deepEqual((await api(B, '/api/search?q=hello')).body.results, []);                               // alice's chat text is not his to find
+  assert.ok(!JSON.stringify((await api(B, '/api/allsessions')).body).includes('hello there'));
+  assert.equal((await api(A, '/api/search?q=pancakes')).body.results.length, 0);
+  bd.kill('SIGTERM');
 });
