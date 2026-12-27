@@ -106,7 +106,7 @@ export function createHistory({ dir, maxBytes = 1 << 30, log = console.log, now 
     let D = devs.get(dk); if (D) return D;
     const owner = dk.slice(0, dk.indexOf('~'));
     D = { dk, owner, R: null, devId: null, rows: new Map(), meta: new Map(), dirty: new Set(), removed: new Set(), info: null, snapshotAt: 0, watching: null, starting: null, noWatchUntil: 0,
-      inflight: new Map(), metaFetch: null, timer: null, indexed: new Map(), changedAt: new Map(), indexFail: new Map() };
+      inflight: new Map(), metaFetch: null, timer: null, indexed: new Map(), changedAt: new Map(), indexFail: new Map(), metaRetried: new Set() };
     const h = open(owner);
     const d = h.q.device.get(dk); if (d) { try { D.info = d.info ? JSON.parse(d.info) : null; } catch {} D.snapshotAt = d.snapshot_at; }
     for (const r of h.q.sessions.all(dk)) {
@@ -171,15 +171,18 @@ export function createHistory({ dir, maxBytes = 1 << 30, log = console.log, now 
   const online = (D) => !!D.watching;
   const live = (D, r) => (online(D) ? r : { ...r, running: false, waiting: false });
 
-  // titles + cwd for sessions not seen yet (one batched call), refetched for a session that had no title when its version changes
+  // titles + cwd for sessions not seen yet or changed (one batched call)
   async function fillMeta(D, R, id, ids) {
-    const need = ids.filter((x) => { const m = D.meta.get(x); return !m || (m.title === null && m.v !== D.rows.get(x)?.version); });
+    // Titles are NOT immutable: an AI title / rename is appended later. So a session that is not running is re-read whenever its version
+    // changed since its meta was taken, and one cached WITHOUT a title (an older device build could not read it) is asked once more per process.
+    const need = ids.filter((x) => { const m = D.meta.get(x), row = D.rows.get(x); return !m || (m.v !== row?.version && !row?.running) || (m.title === null && !D.metaRetried.has(x)); });
     if (!need.length || !online(D)) return;
     if (D.metaFetch) { await D.metaFetch; return fillMeta(D, R, id, ids); }
     D.metaFetch = (async () => {
       const r = await R.resolve(id).call('sessionMeta', { ids: need.slice(0, 200) }).catch(() => null);
       const asked = need.slice(0, 200), got = new Set();
       if (r?.status === 200 && Array.isArray(r.body)) {
+        for (const x of asked) D.metaRetried.add(x);
         for (const m of r.body) { got.add(m.id); D.meta.set(m.id, { title: m.title, cwd: m.cwd, v: D.rows.get(m.id)?.version }); D.dirty.add(m.id); }
         for (const x of asked) if (!got.has(x)) { D.meta.set(x, { title: null, cwd: null, v: D.rows.get(x)?.version }); D.dirty.add(x); } // gone or unreadable: do not ask again at this version
       }

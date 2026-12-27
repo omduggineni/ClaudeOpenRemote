@@ -123,18 +123,62 @@ function summarizeInput(i = {}) {
   return stripWrap(i.command) || i.file_path || i.pattern || i.url || i.description || i.prompt || JSON.stringify(i).slice(0, 200);
 }
 
-// The first lines of a transcript tell its working directory and title (what the session list shows). Immutable once written.
+// What the session list shows for a transcript: its working directory and a title, found the way Claude Code finds them (cheap slices, never a
+// full parse): head = cwd + first real prompt (scanned line by line, past a huge first message such as a pasted image, up to 16 MB);
+// tail = the LAST agent-name / custom-title / ai-title entry in the final 256 KB (they are appended as the chat goes on, so the tail has the
+// current one whatever the chat length). Title order = Claude Code's: agent name, custom title, AI title, first prompt, session id prefix.
+// A session in which nothing was ever said (no user prompt, no title entry) has no meta (null) and is not listed.
+const TAIL_BYTES = 256 * 1024, HEAD_MAX = 16 * 1024 * 1024;
 function readHead(full, st) {
-  let buf;
-  try { const fd = fs.openSync(full, 'r'); buf = Buffer.alloc(Math.min(st.size, 65536)); fs.readSync(fd, buf, 0, buf.length, 0); fs.closeSync(fd); } catch { return null; }
-  let cwd = null, title = null;
-  for (const line of buf.toString('utf8').split('\n')) {
-    try { const e = JSON.parse(line); cwd ||= e.cwd;
-      if (!title && e.type === 'user' && !e.isMeta && !e.isSidechain && !e.isCompactSummary) { const k = classifyUser(textOf(e.message?.content)); if (k && k.kind !== 'out') title = k.text; }
-    } catch {}
-    if (cwd && title) break;
+  let cwd = null, title = null, sawUser = false, fd;
+  try { fd = fs.openSync(full, 'r'); } catch { return null; }
+  try {
+    const CHUNK = 256 * 1024, MAX = Math.min(st.size, HEAD_MAX), buf = Buffer.alloc(CHUNK);
+    let pos = 0, carry = Buffer.alloc(0);
+    const handle = (line) => {
+      try { const e = JSON.parse(line); cwd ||= e.cwd;
+        if (e.type === 'user' && !e.isMeta && !e.isSidechain && !e.isCompactSummary) { sawUser = true;
+          if (!title) { const k = classifyUser(textOf(e.message?.content)); if (k && k.kind !== 'out') title = k.text; } }
+      } catch {}
+    };
+    while (pos < MAX && !(cwd && title)) {
+      const n = fs.readSync(fd, buf, 0, Math.min(CHUNK, MAX - pos), pos); if (n <= 0) break;
+      pos += n; let data = Buffer.concat([carry, buf.subarray(0, n)]), nl;
+      while (!(cwd && title) && (nl = data.indexOf(10)) >= 0) { handle(data.subarray(0, nl).toString('utf8')); data = data.subarray(nl + 1); }
+      carry = data;
+    }
+    if (!(cwd && title) && carry.length && pos >= st.size) handle(carry.toString('utf8'));
+  } catch { return null; } finally { try { fs.closeSync(fd); } catch {} }
+  return { cwd, title: title ? title.replace(/\s+/g, ' ').slice(0, 120) : null, sawUser };
+}
+function readTailTitles(full, st) {
+  const out = {}; let fd;
+  try { fd = fs.openSync(full, 'r'); const start = Math.max(0, st.size - TAIL_BYTES), buf = Buffer.alloc(st.size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    const lines = buf.toString('utf8').split('\n'); if (start > 0) lines.shift(); // the first line may be cut off
+    for (const line of lines) {
+      if (line.charCodeAt(0) !== 123 || !/^\{"type":"(?:agent-name|custom-title|ai-title)"/.test(line)) continue;
+      try { const e = JSON.parse(line);
+        if (e.type === 'agent-name' && e.agentName) out.agentName = e.agentName;
+        else if (e.type === 'custom-title' && e.customTitle) out.customTitle = e.customTitle;
+        else if (e.type === 'ai-title' && e.aiTitle) out.aiTitle = e.aiTitle; } catch {}
+    }
+  } catch {} finally { try { if (fd != null) fs.closeSync(fd); } catch {} }
+  return out;
+}
+const metaCache = new Map(); // full path -> { key: mtime:size, val }
+function sessionMetaOf(full, st) {
+  const key = st.mtimeMs + ':' + st.size, hit = metaCache.get(full); if (hit && hit.key === key) return hit.val;
+  const h = readHead(full, st); let val = null;
+  if (h) {
+    const t = readTailTitles(full, st), named = t.agentName || t.customTitle || t.aiTitle;
+    if (named || h.sawUser) {
+      const id = path.basename(full, '.jsonl');
+      val = { cwd: h.cwd, title: String(named || h.title || id.slice(0, 8)).replace(/\s+/g, ' ').slice(0, 120) || id.slice(0, 8) };
+    }
   }
-  return title ? { cwd, title: title.replace(/\s+/g, ' ').slice(0, 120) } : null;
+  metaCache.set(full, { key, val }); if (metaCache.size > 5000) metaCache.delete(metaCache.keys().next().value);
+  return val;
 }
 // Sort key for a session: when its last real message (user/assistant turn) was written, NOT the file's mtime. mtime also moves for
 // metadata appends, title/summary entries, resumes without a message, sync tools, etc., which floated old chats to the top.
@@ -173,7 +217,7 @@ function listSessions() {
     for (const f of files) {
       const full = path.join(dir, f); let st;
       try { st = fs.statSync(full); if (st.size < 50) continue; } catch { continue; }
-      const h = readHead(full, st); if (!h) continue;
+      const h = sessionMetaOf(full, st); if (!h) continue;
       rows.push({ id: f.replace('.jsonl', ''), title: h.title, cwd: h.cwd, updatedAt: lastMessageAt(full, st) });
     }
   }
@@ -627,7 +671,7 @@ async function call(op, p = {}, { signal } = {}) {
       const out = [];
       for (const id of (Array.isArray(p.ids) ? p.ids : []).slice(0, 200)) {
         const f = typeof id === 'string' && findTranscript(id); if (!f) continue;
-        let h = null; try { h = readHead(f, fs.statSync(f)); } catch {}
+        let h = null; try { h = sessionMetaOf(f, fs.statSync(f)); } catch {}
         out.push({ id, title: h?.title ?? null, cwd: h?.cwd ?? null });
       }
       return ok(out);
