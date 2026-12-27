@@ -96,7 +96,7 @@ The coordinator keeps a cache of each device's session history, so listing sessi
 
 - **Device ops:** `status` (every session: `id`, `version`, `updatedAt`, `running`, `waiting`; stat only, `GET /api/status`), `sessionMeta`
   (`{ids}` -> title and working directory), a `watch` stream (snapshot, then deltas), and an opt-in `version` on `session` replies.
-- **List:** built from the `watch` stream plus titles fetched once per session. Running / waiting always come from the device.
+- **List:** built from the `watch` stream plus titles from `sessionMeta` (fetched once, and again whenever a session that is not running changes; a session with no title is asked once more per process). The device finds a title the way Claude Code does: agent name / custom title / AI title from the last 256 KB of the transcript, else the first prompt (scanned from the head, up to 16 MB, so a huge first message such as a pasted image cannot hide a session), else the session id prefix. A session in which nothing was said has none and is not listed. Running / waiting always come from the device.
 - **Chat pages:** stored per (session, limit, before) with the session's `version`; served while the version the device last reported is
   unchanged, refetched on any change (never merged: tool results and subagent steps change earlier items). `chat` / `events` are live
   from the device and never cached; the legacy whole-transcript read is passed through.

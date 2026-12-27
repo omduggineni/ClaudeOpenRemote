@@ -2,8 +2,8 @@
 // so that listing sessions and simply READING a chat does not need the device, most of the time, and keeps working while it is offline.
 //
 //   list      The coordinator subscribes to the device's `watch` stream (a snapshot of every session's status, then deltas) and so always
-//             knows every session's id, `version`, `updatedAt` and running / waiting state. Titles and working directories (immutable once
-//             written) are fetched once per session with `sessionMeta`. The `sessions` reply is built from that, in the device's own shape.
+//             knows every session's id, `version`, `updatedAt` and running / waiting state. Titles and working directories are fetched with
+//             `sessionMeta` (the title can change: an AI title or a rename is appended later, so a quiet session is re-read when its version moves). The `sessions` reply is built from that, in the device's own shape.
 //   contents  `session` pages are stored under (session, limit, before) together with the session's `version`. A page is served from the
 //             cache while the version the device last reported equals the page's. Any change (a new message, a tool result arriving for an
 //             earlier item, a subagent step, a new secret) changes the version, and the next read goes to the device and refills. Pages are
