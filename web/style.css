@@ -199,3 +199,12 @@ h1{font-size:34px;margin:12px 0 30px}
 .hit .snip{display:block;margin-top:3px;color:var(--text,#fff);opacity:.8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hit mark{background:#f5a62366;color:inherit;border-radius:3px;padding:0 1px}
 #hits .note{color:var(--sec);font-size:14px;margin:0 0 8px}
+
+/* --- no sideways scrolling in chat --- */
+html,body{max-width:100%;overflow-x:hidden}
+.msgs{overflow-x:hidden;min-width:0}
+.msgs>*{min-width:0;max-width:100%;box-sizing:border-box}
+.a,.a p,.a li,.a a,.a h1,.a h2,.a h3,.a h4,.a blockquote{min-width:0;overflow-wrap:anywhere}
+.a img,.a video{max-width:100%;height:auto}
+.tool summary{min-width:0}.tool summary span{min-width:0}
+.tool details,.tool{overflow:hidden}
