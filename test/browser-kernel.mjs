@@ -59,7 +59,8 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
 { const { page, errors, ctx } = await open('', { route: (p) => p.route('**/plugins/slash-bar.mjs', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: 'export default (ctx) => { throw new Error("broken on purpose"); };' })) });
   await home(page); assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'extensions-menu']);
   assert.ok(errors.some((e) => /slash-bar failed to load/.test(e) || /broken on purpose/.test(e))); assert.ok(await page.$('#exts'));
-  await page.fill('textarea', 'perm please'); await page.click('#send'); await page.waitForSelector('.perm .allow'); ok('a broken plugin is skipped and logged; the rest of the app works'); await ctx.close(); }
+  await page.fill('textarea', 'perm please'); await page.click('#send'); await page.waitForSelector('.perm .allow'); await page.click('.perm .allow'); await page.waitForFunction(() => document.body.innerText.includes('listed'));
+  ok('a broken plugin is skipped and logged; the rest of the app works'); await ctx.close(); }
 
 // 8. Solid itself cannot load: the app still runs without the Solid plugins
 { const { page, ctx } = await open('', { route: (p) => p.route('**/vendor/solid.js', (r) => r.fulfill({ status: 404, body: 'no' })) });
@@ -70,7 +71,23 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
 { const { page, ctx } = await open('', { route: (p) => p.route('**/app.js', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: 'throw new Error("shell broke");' })) });
   await page.waitForSelector('#reset'); assert.ok(await page.$('#safe')); assert.match(await page.innerText('#app'), /could not start/); ok('a broken shell shows the recovery screen (safe mode / reset cache)'); await ctx.close(); }
 
-// 10. the service worker's offline list only names files that exist, and covers every module the boot needs
+// 10. the phone workflow: a run is waiting for approval, the browser goes away, a NEW browser opens that chat from the notification's link
+// (/#open=<json>, what sw.js opens when no window is left) and approves.
+{ const a = await open(''); await a.page.waitForSelector('.sess'); await a.page.fill('#prompt', 'perm please'); await a.page.click('#send');
+  await a.page.waitForSelector('.perm .allow');
+  const runs = await (await a.page.request.get(base + '/api/runs', { headers: { authorization: 'Bearer test' } })).json(); assert.equal(runs.length, 1, 'one live run'); await a.ctx.close(); // gone without answering: the run must wait
+  // (a real claude writes the session's transcript as soon as the run starts; the fake one does not, so put one where the bridge looks)
+  const proj = path.join(WEB, '..', 'test', '.work', 'home', '.claude', 'projects', '-run'); fs.mkdirSync(proj, { recursive: true });
+  fs.writeFileSync(path.join(proj, runs[0].sessionId + '.jsonl'), JSON.stringify({ type: 'user', cwd: runs[0].cwd, message: { content: 'perm please' } }) + '\n');
+  const link = '#open=' + encodeURIComponent(JSON.stringify({ sessionId: runs[0].sessionId, cwd: runs[0].cwd })), b = await open(link);
+  await b.page.waitForSelector('.perm .allow', { timeout: 15000 }); assert.ok(await b.page.$('#exts'), 'the chat header has its 🧩 button');
+  await b.page.click('.perm .allow'); await b.page.waitForSelector('.perm .allow', { state: 'detached' });
+  // (the approval must reach the agent: its run finishes. What the re-attached chat prints afterwards is the same as before the kernel: not asserted)
+  for (let i = 0; i < 50; i++) { const r = await (await b.page.request.get(base + '/api/runs', { headers: { authorization: 'Bearer test' } })).json(); if (!r.length) break; await b.page.waitForTimeout(200); }
+  assert.equal((await (await b.page.request.get(base + '/api/runs', { headers: { authorization: 'Bearer test' } })).json()).length, 0, 'the run finished after the approval');
+  assert.deepEqual(b.errors, []); ok('a new browser opening the notification link: the waiting approval and the 🧩 button are there, approving finishes the run'); await b.ctx.close(); }
+
+// 11. the service worker's offline list only names files that exist, and covers every module the boot needs
 { const sw = fs.readFileSync(path.join(WEB, 'sw.js'), 'utf8'), list = JSON.parse(sw.match(/const SHELL = (\[[^\]]*\])/)[1].replace(/'/g, '"'));
   for (const f of list) if (f !== '/') assert.ok(fs.existsSync(path.join(WEB, f)), `sw.js lists ${f} but it does not exist`);
   const need = ['/boot.mjs', '/kernel.mjs', '/app.js', '/rpc.mjs', '/plugins/index.mjs', ...fs.readdirSync(path.join(WEB, 'plugins')).map((f) => '/plugins/' + f), ...fs.readdirSync(path.join(WEB, 'vendor')).filter((f) => f.endsWith('.js')).map((f) => '/vendor/' + f), ...fs.readdirSync(path.join(WEB, 'ext')).map((f) => '/ext/' + f)];

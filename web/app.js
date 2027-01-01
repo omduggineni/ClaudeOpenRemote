@@ -85,7 +85,7 @@ async function loadAll() {
 async function refresh() {
   await refreshDevices();
   const all = loadAll(), dev = S.dev;
-  try { const [i, s] = await Promise.all([api('/api/info'), api('/api/sessions')]); if (dev !== S.dev) return; S.info = i; S.sessions = s; { const o = document.getElementById('opts'); if (o) o.innerHTML = optsLabel(); } /* (harnesses are known now) */ S.online = !S.devices.length || devOn(dev); // (the user may have switched computers meanwhile; a coordinator that caches history answers for an offline computer too: shown as offline)
+  try { const [i, s] = await Promise.all([api('/api/info'), api('/api/sessions')]); if (dev !== S.dev) return; S.info = i; S.sessions = s; kernel?.notify('app/info'); { const o = document.getElementById('opts'); if (o) o.innerHTML = optsLabel(); } /* (harnesses are known now) */ S.online = !S.devices.length || devOn(dev); // (the user may have switched computers meanwhile; a coordinator that caches history answers for an offline computer too: shown as offline)
     if (!S.folder || !i.folders.includes(S.folder)) save('folder', i.folders[0] || ''); }
   catch { if (dev === S.dev) S.online = false; }
   await all;

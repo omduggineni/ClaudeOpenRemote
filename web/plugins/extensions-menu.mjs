@@ -1,6 +1,6 @@
 // The 🧩 button in the chat header and its menu: every item an extension offers (`extensions` registry, each extension's menu(chat)).
 // Fills the `chat-actions` slot. Shows an empty spacer when no extension has anything for this computer, so the header keeps its layout.
-import { createSignal, createMemo, Show, For, onCleanup } from 'solid-js';
+import { createSignal, Show, For, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import html from 'solid-js/html';
 
@@ -8,7 +8,10 @@ export default function extensionsMenu(ctx) {
   const { fromRegistry } = ctx.require('ui');
   function ExtensionsMenu(p) { // p: { chat, info() }
     const exts = fromRegistry(ctx.registry('extensions'));
-    const items = createMemo(() => exts().map(([, x]) => x).filter((x) => x.available?.(p.info())).flatMap((x) => (x.menu?.(p.chat) || []).map((it) => ({ ...it, ext: x.name }))));
+    // (a plain function, not a memo: menu(chat) and info() are not reactive, so they are read afresh each time the menu opens, as before)
+    const [tick, bump] = createSignal(0); // the computer's `info` (what `available` looks at) can arrive after the header is built (a chat opened from a notification link)
+    onCleanup(ctx.on('app/info', () => bump((t) => t + 1)));
+    const items = () => (tick(), exts()).map(([, x]) => x).filter((x) => x.available?.(p.info())).flatMap((x) => (x.menu?.(p.chat) || []).map((it) => ({ ...it, ext: x.name })));
     const [open, setOpen] = createSignal(null); // null | { top, right }
     let off = null;
     const close = () => { setOpen(null); document.removeEventListener('click', close, true); off = null; };
