@@ -11,6 +11,9 @@
 //   dataDir                    the coordinator's state folder (CR_DATA_DIR; standalone: ~/.claude-remote/coordinator). Keep files under a
 //                              sub-folder named after the plugin, mode 0600 / 0700.
 //   log(msg)                   console log
+//   openDb(schema)             this plugin's SQLite database, <dataDir>/<module name>.db: the same node:sqlite API the coordinator itself uses
+//                              (DatabaseSync: prepare / exec / ...; WAL, private file; `schema` is run on open, use CREATE TABLE IF NOT EXISTS).
+//   tx(db, fn)                 run fn() in one transaction
 //   callDevice(account, device, op, params) -> Promise<{ status, body }>   call an op on a connected device (503 when it is not connected)
 //
 // Identity. Everything a plugin learns about WHO is calling comes from the connection, never from a request's params:
@@ -31,6 +34,7 @@
 // Users can never call linkOps, and a device can only call linkOps: the two tables are separate.
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { openDb, tx } from '../db.mjs';
 
 const ok = (body) => ({ status: 200, body });
 const NAME_RE = /^[a-z][a-z0-9-]*$/;
@@ -44,7 +48,7 @@ export async function createPluginHost({ dataDir, log = console.log, names = (pr
     const peer = live.get(k(account, device)); if (!peer) return { status: 503, body: { error: 'device offline' } };
     try { return await peer.remote.call(op, params); } catch { return { status: 503, body: { error: 'device disconnected' } }; }
   };
-  const ctx = { dataDir, log, callDevice };
+  const ctxFor = (name) => ({ dataDir, log, callDevice, tx, openDb: (schema) => openDb(path.join(dataDir, `${name}.db`), schema) });
   const plugins = [], linkOps = new Map(), userOps = new Map();
   for (const n of list) {
     let spec;
@@ -53,7 +57,7 @@ export async function createPluginHost({ dataDir, log = console.log, names = (pr
     else throw new Error(`CR_COORDINATOR_PLUGINS: "${n}" is neither a plugin name nor an absolute path`);
     const f = (await import(new URL(spec, import.meta.url).href)).default;
     if (typeof f !== 'function') throw new Error(`CR_COORDINATOR_PLUGINS: ${n} has no default-exported factory`);
-    const p = f(ctx);
+    const p = f(ctxFor(NAME_RE.test(n) ? n : path.basename(n, '.mjs')));
     if (!p || !NAME_RE.test(p.name || '')) throw new Error(`coordinator plugin ${n}: needs a name like "my-plugin"`);
     if (plugins.some((x) => x.name === p.name)) throw new Error(`coordinator plugin ${p.name}: loaded twice`);
     for (const [table, into, what] of [[p.linkOps, linkOps, 'linkOps'], [p.ops, userOps, 'ops']]) {

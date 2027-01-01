@@ -9,6 +9,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import net from 'node:net';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 import { fixtures, federated, server, sleep, WORK, H } from './lib.mjs';
 
 const fx = fixtures();
@@ -44,8 +46,13 @@ test('plugin host: ops are named after their plugin, identity comes from the con
   assert.equal((await a.call('push-key.anything', {})).status, 404); assert.equal((await a.call('nope', {})).status, 404);
   assert.equal((await a.call('vault.put', { blob: 5 })).status, 400);
   assert.equal(host.hasOp('vault.get'), false, 'linkOps are not user ops');
-  await a.call('vault.put', { blob: 'BBB' }); assert.ok(fs.readdirSync(path.join(dir, 'vault')).some((f) => f.endsWith('.prev')), 'previous version kept');
+  await a.call('vault.put', { blob: 'BBB' });
+  const { DatabaseSync } = await import('node:sqlite'), raw = new DatabaseSync(path.join(dir, 'vault.db'), { readOnly: true });
+  assert.deepEqual(raw.prepare('SELECT rev, blob FROM vault_version WHERE account = ? ORDER BY rev').all('acct-a').filter((r) => r.blob).map((r) => ({ ...r })), [{ rev: 1, blob: 'AAA' }, { rev: 2, blob: 'BBB' }].map((r) => ({ ...r })), 'earlier versions kept');
+  assert.equal(fs.statSync(path.join(dir, 'vault.db')).mode & 0o777, 0o600);
   await a.call('vault.put', { blob: null }); assert.equal((await a.call('vault.get', {})).body.blob, null);
+  for (let i = 0; i < 8; i++) await a.call('vault.put', { blob: 'V' + i });
+  assert.equal(raw.prepare('SELECT COUNT(*) AS n FROM vault_version WHERE account = ?').get('acct-a').n, 5, 'only the last versions are kept'); assert.equal((await a.call('vault.get', {})).body.blob, 'V7'); raw.close();
   // naming rules + user ops
   const x0 = path.join(WORK, 'demo-plugin-bad.mjs'), x = path.join(WORK, 'demo-plugin.mjs'); // (modules are cached by path: one file per version)
   fs.writeFileSync(x0, `export default () => ({ name: 'demo', ops: { 'hello': async () => ({ status: 200, body: {} }) } });`);
@@ -143,19 +150,20 @@ async function saveSecret(srv, run, name, value) {
   ac.abort(); return JSON.parse(t.split('\n').find((l) => l.includes('"kind":"session"')).slice(6)).sessionId;
 }
 const has = async (srv, id, name) => { const l = (await api(srv)('GET', `/api/secrets?sessionId=${id}`)).body; return Array.isArray(l) && l.some((e) => e.name === name); };
-const jsonFile = (dir) => fs.existsSync(dir) && fs.readdirSync(dir).find((f) => f.endsWith('.json'));
+// the database as the coordinator's SQLite sees it: every stored blob, as text (WAL included: the values may not be checkpointed yet)
+const dbBlobs = (f) => { const { DatabaseSync } = require('node:sqlite'); const d = new DatabaseSync(f, { readOnly: true }); try { return d.prepare('SELECT COUNT(*) AS n FROM vault_version WHERE blob IS NOT NULL').get().n; } catch { return 0; } finally { d.close(); } };
+const dbText = (f) => [f, f + '-wal'].map((x) => (fs.existsSync(x) ? fs.readFileSync(x, 'latin1') : '')).join('');
 
 test('end to end (coordinator + device): ciphertext at the coordinator, key at the device, both survive restarts', async () => {
-  const srv = federated('vault', 7994, fx), VAULT_DIR = path.join(WORK, 'data-vault', 'vault'), DKEY = path.join(srv.dirs.crhome, '.claude-remote', 'vault.key');
+  const srv = federated('vault', 7994, fx), VAULT_DB = path.join(WORK, 'data-vault', 'vault.db'), DKEY = path.join(srv.dirs.crhome, '.claude-remote', 'vault.key');
   const DEV = { CR_PLUGINS: 'secrets' };
   await srv.startCoordinator(); srv.startDevice(DEV); await srv.ready();
   try {
     const run = await liveRun(srv);
     const sess = await saveSecret(srv, run, 'DEMO_TOKEN', 'super-secret-value-123');
-    await until(() => jsonFile(VAULT_DIR), 8000);
-    const file = path.join(VAULT_DIR, jsonFile(VAULT_DIR));
-    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-    assert.ok(!fs.readFileSync(file, 'utf8').includes('super-secret-value-123'), 'no plaintext at the coordinator');
+    await until(() => fs.existsSync(VAULT_DB) && dbBlobs(VAULT_DB) > 0, 8000);
+    assert.equal(fs.statSync(VAULT_DB).mode & 0o777, 0o600);
+    assert.ok(!dbText(VAULT_DB).includes('super-secret-value-123'), 'no plaintext at the coordinator');
     assert.equal(fs.readFileSync(DKEY, 'utf8').trim().length, 64, 'the key is on the device');
     assert.ok(!fs.existsSync(path.join(srv.dirs.crhome, '.claude-remote', 'vault.enc')), 'no local vault file');
     const rpc = await import('../web/rpc.mjs'); const ws = rpc.connect({ url: srv.base.replace(/^http/, 'ws') + '/ws', token: 'test' });
@@ -177,8 +185,8 @@ test('end to end (standalone): the coordinator half in the same process stores t
   await srv.start();
   try {
     const run = await liveRun(srv), sess = await saveSecret(srv, run, 'SA_TOKEN', 'standalone-secret-789');
-    const dir = path.join(WORK, 'data-vault-sa', 'vault'); await until(() => jsonFile(dir), 8000);
-    assert.ok(!fs.readFileSync(path.join(dir, jsonFile(dir)), 'utf8').includes('standalone-secret-789'));
+    const db = path.join(WORK, 'data-vault-sa', 'vault.db'); await until(() => fs.existsSync(db) && dbBlobs(db) > 0, 8000);
+    assert.ok(!dbText(db).includes('standalone-secret-789'));
     assert.ok(fs.existsSync(path.join(srv.dirs.crhome, '.claude-remote', 'vault.key')));
     await srv.stop(); await srv.start();
     await until(() => has(srv, sess, 'SA_TOKEN'), 10000);

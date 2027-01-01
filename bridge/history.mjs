@@ -24,7 +24,7 @@
 // the account's scope `R`, and a device the scope does not know is never answered from here.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openDb, tx as dbTx } from './db.mjs';
 import { mergeRows } from './sessions-merge.mjs';
 
 const OPS = new Set(['sessions', 'session', 'info', 'status']);
@@ -76,8 +76,7 @@ export function createHistory({ dir, maxBytes = 1 << 30, log = console.log, now 
   function open(owner) {
     let h = dbs.get(owner); if (h) return h;
     const file = path.join(dir, owner + '.db');
-    fs.closeSync(fs.openSync(file, 'a', 0o600));                       // created private; SQLite gives -wal / -shm the same mode
-    const db = new DatabaseSync(file); db.exec(SCHEMA);
+    const db = openDb(file, SCHEMA);                                    // private file, WAL (db.mjs)
     h = { db, total: db.prepare('SELECT COALESCE(SUM(bytes), 0) AS n FROM page').get().n, q: {
       device: db.prepare('SELECT info, snapshot_at FROM device WHERE dk = ?'),
       putDevice: db.prepare('INSERT OR REPLACE INTO device (dk, info, snapshot_at) VALUES (?, ?, ?)'),
@@ -99,7 +98,7 @@ export function createHistory({ dir, maxBytes = 1 << 30, log = console.log, now 
     } };
     dbs.set(owner, h); return h;
   }
-  const tx = (h, fn) => { h.db.exec('BEGIN'); try { fn(); h.db.exec('COMMIT'); } catch (e) { try { h.db.exec('ROLLBACK'); } catch {} throw e; } };
+  const tx = (h, fn) => { dbTx(h.db, fn); };
 
   const devs = new Map();
   function dev(dk) {
