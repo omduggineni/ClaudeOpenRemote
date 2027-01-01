@@ -61,7 +61,10 @@ function sseSink(res) {
 
 // `devices`: a registry (devices.mjs) of devices that dial in; or `device`: one in-process device (standalone).
 // `auth` + `accounts` (OIDC mode, see above) replace `token` and the static registry.
-export function createCoordinator({ device = null, devices = null, token = null, auth = null, accounts = null, history = null, pushKey = null, webDir, loopbackOk = false, allowedHosts = [] }) {
+export function createCoordinator({ device = null, devices = null, token = null, auth = null, accounts = null, history = null, plugins = null, webDir, loopbackOk = false, allowedHosts = [] }) {
+  // Coordinator plugins (coordinator-plugins/index.mjs). Without a host nothing is installed: devices' calls are refused, no user ops exist.
+  const noop = { status: 404, body: { error: 'unknown op' } };
+  plugins ||= { hasOp: () => false, deviceLinked() {}, deviceGone() {}, linkHandler: () => ({ call: async () => noop, stream: async () => noop, file: async () => noop }) };
   const reg = auth ? null : devices || singleDevice(device, os.hostname().replace(/\.local$/, ''));
   const peerAllowed = makePeerCheck(loopbackOk);
   let wsClients = 0;
@@ -91,13 +94,17 @@ export function createCoordinator({ device = null, devices = null, token = null,
   // `link.*` ops are for the coordinator's own use on the device link (e.g. handing over the push key): never from a user.
   const LINK_ONLY = { status: 404, body: { error: 'unknown op' } };
   const linkOnly = (op) => typeof op === 'string' && op.startsWith('link.');
-  // A device just connected: give it what it gets from the coordinator. pushKey: the one VAPID key all computers use (plugins/push.mjs),
-  // so a browser's single push subscription works with every one of them. Old devices / devices without the push plugin answer 404: fine.
-  const onDeviceLink = (peer, id) => {
-    if (pushKey) peer.remote.call('link.pushKey', pushKey).then((r) => { if (r?.status !== 200 && r?.status !== 404) console.error(`device ${id}: push key refused (${r?.status} ${r?.body?.error || ''})`); }, () => {});
+  // A device's link: its own calls go to the coordinator plugins' linkOps (identity = the connection's, never a param), and the plugins are told
+  // when it comes and goes. The handler is built first because createPeer needs it; `attachLink` finishes once the registry knows the peer.
+  const linkPeer = (ws, identity, attach) => {
+    const peer = createPeer(ws, { handler: plugins.linkHandler(identity) });
+    attach(peer);
+    const prev = peer.onclose; peer.onclose = (...a) => { prev?.(...a); plugins.deviceGone(identity, peer); };
+    plugins.deviceLinked(identity, peer);
   };
   const callOn = async (R, id, op, params, opts) => {
     if (linkOnly(op)) return LINK_ONLY;
+    if (plugins.hasOp(op)) return plugins.userCall(op, params, { account: R.owner ?? 'default' }); // a coordinator plugin's user op (`<plugin>.<op>`)
     if (op === 'devices') return { status: 200, body: { devices: R.list(), default: R.defaultId } };
     // One list of every session on every device of the caller's account, and full-text search over all of them. Answered here, never by one device.
     if (op === 'sessionsAll') return history ? history.all(R, params || {}) : allFromDevices(R, params || {}, opts);
@@ -179,12 +186,12 @@ export function createCoordinator({ device = null, devices = null, token = null,
       const ws = await acceptWs(req, socket, head, { authenticate: (t) => auth.device(t) }); if (!ws) return;
       const c = ws.who, asked = url.searchParams.get('id') || '';
       const id = ID_RE.test(asked) ? asked : slugId(c.node) || 'device';
-      const peer = createPeer(ws, {}); accounts.attach(c.owner, id, peer, url.searchParams.get('name') || '', c.exp); onDeviceLink(peer, id);
+      linkPeer(ws, { account: c.owner, device: id }, (peer) => accounts.attach(c.owner, id, peer, url.searchParams.get('name') || '', c.exp));
       return;
     }
     if (url.pathname === '/device' && reg.authenticate) {
       const ws = await acceptWs(req, socket, head, { authenticate: reg.authenticate }); if (!ws) return;
-      const peer = createPeer(ws, {}); reg.attach(ws.who, peer, url.searchParams.get('name') || ''); onDeviceLink(peer, ws.who);
+      linkPeer(ws, { account: 'default', device: ws.who }, (peer) => reg.attach(ws.who, peer, url.searchParams.get('name') || ''));
       return;
     }
     refuse(404, 'Not Found');

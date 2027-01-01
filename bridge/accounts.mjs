@@ -60,6 +60,7 @@ export function createAccounts({ file = null, defaultId = null, log = console.lo
     scope(owner) {
       const ids = () => Object.keys(known[owner] || {}).sort();
       const scoped = {
+        owner, // (coordinator plugins' user ops are told which account is calling)
         list() { return ids().map((id) => { const l = live.get(deviceKey(owner, id)); return { id, name: l?.name || known[owner][id].name || id, connected: !!l, ...(l ? { since: l.since } : {}) }; }); },
         get defaultId() {
           if (defaultId) return known[owner]?.[defaultId] ? defaultId : null;

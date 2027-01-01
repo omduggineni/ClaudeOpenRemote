@@ -6,6 +6,8 @@
 import path from 'node:path';
 import { createDevice } from './device.mjs';
 import { createCoordinator } from './coordinator.mjs';
+import os from 'node:os';
+import { createPluginHost } from './coordinator-plugins/index.mjs';
 import { loadToken, tailscaleIP, makeServer, allowedHosts } from './common.mjs';
 
 const BRIDGE_DIR = path.dirname(new URL(import.meta.url).pathname);
@@ -18,9 +20,14 @@ if (!HOST) { console.error('Tailscale IP not found. Start Tailscale or set BIND_
 const LOOPBACK_OK = process.env.SERVE_LOOPBACK === '1'; // needed for `tailscale serve` (HTTPS) which proxies from 127.0.0.1
 
 // The bearer token doubles as the attachment-link signing key, as it always has (links issued before a restart stay valid).
-const device = createDevice({ fileKey: TOKEN });
-const { handler, upgrade } = createCoordinator({ device, token: TOKEN, webDir: path.join(BRIDGE_DIR, '..', 'web'), loopbackOk: LOOPBACK_OK, allowedHosts: allowedHosts() });
+// The coordinator half's plugins (coordinator-plugins/) run in this process too: the device reaches them by a function call (identity local/local),
+// so e.g. the secrets vault is stored by the coordinator half exactly as it is behind a separate coordinator.
+const dataDir = process.env.CR_DATA_DIR || path.join(process.env.CR_HOME || os.homedir(), '.claude-remote', 'coordinator');
+const plugins = await createPluginHost({ dataDir });
+const device = createDevice({ fileKey: TOKEN, coordinator: plugins.inProcess({ account: 'local', device: 'local' }) });
+const { handler, upgrade } = createCoordinator({ device, token: TOKEN, plugins, webDir: path.join(BRIDGE_DIR, '..', 'web'), loopbackOk: LOOPBACK_OK, allowedHosts: allowedHosts() });
 
+plugins.start();
 device.start();
 const binds = [...new Set(LOOPBACK_OK ? [HOST, '127.0.0.1'] : [HOST])];
 for (const h of binds) { const { server, scheme } = makeServer(handler, upgrade); server.listen(PORT, h, () => console.log(`Pinwheel bridge listening on ${scheme}://${h}:${PORT}`)); }

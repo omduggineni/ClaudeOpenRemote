@@ -22,10 +22,10 @@ import { Vault, sweepTmp, makeScrubber, scrubDeep, redactString, validateName, v
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ok = (body) => ({ status: 200, body });
 
-export default function createSecretsPlugin({ runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR }) {
+export default function createSecretsPlugin({ runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR, coordinator }) {
   const SHIM = path.join(BRIDGE_DIR, 'cr-secret.mjs');
   const CTL_SOCK = path.join(RUNS_DIR, 'ctl.sock');
-  const vault = new Vault(), scrubFor = makeScrubber(vault), nonces = new Nonces();
+  const vault = new Vault({ coordinator, onLoaded: () => { for (const run of runs.values()) if (!run.done && vault.has(vaultKey(run))) markActive(run); } }), scrubFor = makeScrubber(vault), nonces = new Nonces();
 
   // Per-run state: `key` = the vault key (the session id; follows the session when a resume gets a new id), `tools` = the tool calls seen
   // in the model's own output (the pre-hook verifies Bash calls against them before injecting anything).
@@ -181,6 +181,7 @@ export default function createSecretsPlugin({ runs, emit, CLAUDE, RUNS_DIR, BRID
       refreshAutoMode(); setInterval(refreshAutoMode, 10 * 60 * 1000).unref();
       sweepTmp(); setInterval(sweepTmp, 10 * 60 * 1000).unref();
       startCtl();
+      vault.load(); // the encrypted vault comes from the coordinator (retries until it answers)
     },
   };
 }

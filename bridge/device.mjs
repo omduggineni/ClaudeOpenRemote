@@ -721,12 +721,14 @@ function start() {
   adoptRuns();
 }
 
-export function createDevice({ fileKey } = {}) {
+// `coordinator`: how plugins reach the coordinator half ({ call(op, params) -> { status, body } }; coordinator-plugins/): a function call when the
+// coordinator shares this process, the device link otherwise (device-main.mjs). Without one every call answers 503.
+export function createDevice({ fileKey, coordinator = null } = {}) {
   if (!fileKey) throw new Error('createDevice: fileKey required');
   FILE_KEY = fileKey;
   if (!plugins.length) { // (one device per process: plugins are created once)
     const CORE_OPS = ['info', 'sessions', 'status', 'sessionMeta', 'session', 'runs', 'attachments', 'permission', 'answer', 'btw', 'commands', 'cancel'];
-    plugins = pluginFactories.map((f) => f({ runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR, harness: harnessById }));
+    plugins = pluginFactories.map((f) => f({ runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR, harness: harnessById, coordinator: coordinator || { call: async () => ({ status: 503, body: { error: 'no coordinator' } }) } }));
     for (const x of plugins) {
       for (const k of x.promptKinds || []) promptKinds.add(k);
       for (const [name, fn] of Object.entries(x.ops || {})) {

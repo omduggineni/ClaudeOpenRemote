@@ -29,16 +29,21 @@ try { assertSecure(URL_, insecure); } catch (e) { console.error(e.message); proc
 const keyFile = path.join(process.env.CR_HOME || os.homedir(), '.claude-remote', 'file.key');
 fs.mkdirSync(path.dirname(keyFile), { recursive: true, mode: 0o700 });
 if (!fs.existsSync(keyFile)) fs.writeFileSync(keyFile, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
-const device = createDevice({ fileKey: fs.readFileSync(keyFile, 'utf8').trim() });
+// Plugins reach the coordinator's plugins over this link (coordinator-plugins/): 503 while it is down, and the caller retries.
+let coordLink = null; // the current connection's `remote`
+const coordinator = { call: async (op, params) => { if (!coordLink) return { status: 503, body: { error: 'coordinator not connected' } }; try { return await coordLink.call(op, params); } catch (e) { return { status: 503, body: { error: e.message } }; } } };
+const device = createDevice({ fileKey: fs.readFileSync(keyFile, 'utf8').trim(), coordinator });
 device.start();
 
 const wsOptions = { maxPayload: MAX_MESSAGE, ...(process.env.CR_CA_FILE ? { ca: fs.readFileSync(process.env.CR_CA_FILE) } : {}) };
 function dial(token, { onAuthFail, ...rest } = {}) {
   const link = new URL(URL_); link.searchParams.set('name', NAME); if (process.env.CR_DEVICE_ID) link.searchParams.set('id', process.env.CR_DEVICE_ID);
-  return connect({ url: link.href, token, handler: device, insecure, WebSocketImpl: WebSocket, wsOptions, pingMs: 25000,
+  const c = connect({ url: link.href, token, handler: device, insecure, WebSocketImpl: WebSocket, wsOptions, pingMs: 25000,
     onStatus: (s) => console.log(`coordinator link: ${s}`), onAuthFail,
     // Not an exit: under launchd / systemd that would only restart us and start the tug of war over again. Stay up, idle, and say why.
     onReplaced: () => console.error(`!! Another connection is using this device's credential (a second copy of this device, or two computers given the same CR_DEVICE_TOKEN / CR_DEVICE_ID) and took our place. Not reconnecting: stop the duplicate, then restart this process. Runs here keep going.`), ...rest });
+  coordLink = c.remote;
+  return c;
 }
 
 if (TOKEN) {

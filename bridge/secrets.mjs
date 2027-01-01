@@ -21,64 +21,104 @@ export function validateName(name) {
 export const validateValue = (v) => (typeof v !== 'string' || !v.length || v.length > 65536 || v.includes('\0')) ? 'invalid value' : null;
 
 // ---------------------------------------------------------------- encrypted vault
+// Where things live: the KEY stays on this computer (DIR/vault.key, mode 0600, made on first use); the encrypted vault (AES-256-GCM) is kept by
+// the coordinator half (coordinator-plugins/vault.mjs), which only ever sees ciphertext. Neither half alone can read a secret, and no OS keychain
+// is involved. Standalone, the coordinator half runs in the same process; behind a separate coordinator it is reached over the device link.
 const DIR = path.join(process.env.CR_HOME || os.homedir(), '.claude-remote');
-const SERVICE = 'claude-remote-vault';
+const AAD = Buffer.from('claude-remote-vault/2');
 export const TMP_DIR = path.join(DIR, 'tmp'); // capture files of in-flight Bash commands (raw output until the EXIT trap filters it): private, swept when stale
 
 function loadKey() {
   const keyFile = path.join(DIR, 'vault.key');
-  if (process.platform === 'darwin') {
-    try { return Buffer.from(execFileSync('security', ['find-generic-password', '-s', SERVICE, '-w'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(), 'hex'); } catch {}
-  }
-  try { return Buffer.from(fs.readFileSync(keyFile, 'utf8').trim(), 'hex'); } catch {}
+  try { const k = Buffer.from(fs.readFileSync(keyFile, 'utf8').trim(), 'hex'); if (k.length === 32) return k; } catch {}
+  fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
   const key = crypto.randomBytes(32);
-  if (process.platform === 'darwin') {
-    try { execFileSync('security', ['add-generic-password', '-s', SERVICE, '-a', os.userInfo().username, '-w', key.toString('hex'), '-U'], { stdio: 'ignore' }); return key; } catch {}
-  }
   fs.writeFileSync(keyFile, key.toString('hex'), { mode: 0o600 });
-  console.warn('secrets: macOS Keychain unavailable, vault key stored in', keyFile);
   return key;
 }
+// Vaults written before the coordinator kept them were encrypted with a key in the macOS keychain. Read once, only to import such a file.
+function legacyKeychainKey() {
+  if (process.platform !== 'darwin') return null;
+  try { return Buffer.from(execFileSync('security', ['find-generic-password', '-s', 'claude-remote-vault', '-w'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(), 'hex'); } catch { return null; }
+}
+function seal(key, data) {
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', key, iv); c.setAAD(AAD);
+  const enc = Buffer.concat([c.update(JSON.stringify(data), 'utf8'), c.final()]);
+  return JSON.stringify({ v: 2, iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), data: enc.toString('base64') });
+}
+function unseal(key, blob) { // throws when the key is wrong or the blob was changed
+  const raw = JSON.parse(blob), d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(raw.iv, 'base64')); d.setAuthTag(Buffer.from(raw.tag, 'base64'));
+  if (raw.v === 2) d.setAAD(AAD);
+  return JSON.parse(Buffer.concat([d.update(Buffer.from(raw.data, 'base64')), d.final()]).toString('utf8'));
+}
 
+// The vault is held in memory and used synchronously; the encrypted copy is synced to the coordinator in the background.
+//   coordinator  { call(op, params) -> { status, body } } (device.mjs ctx.coordinator); without one the vault is in memory only
+//   file         where an older vault.enc sits: imported (once) when the coordinator has none yet, then renamed vault.enc.imported
+// Entries saved before the first successful sync (coordinator unreachable) are kept in memory and uploaded when it answers: the vault never
+// uploads before it has read what the coordinator holds, so it cannot overwrite it with a partial copy.
 export class Vault {
-  constructor(file = path.join(DIR, 'vault.enc')) {
-    this.file = file; this.mem = new Map(); this.rev = 0; // sessionKey -> Map(name -> { value, desc, at, persist })
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); fs.mkdirSync(TMP_DIR, { recursive: true, mode: 0o700 });
-    try { fs.chmodSync(path.dirname(file), 0o700); } catch {}
-    this.key = null;
-    try {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-      this.key = loadKey();
-      const d = crypto.createDecipheriv('aes-256-gcm', this.key, Buffer.from(raw.iv, 'base64')); d.setAuthTag(Buffer.from(raw.tag, 'base64'));
-      const data = JSON.parse(Buffer.concat([d.update(Buffer.from(raw.data, 'base64')), d.final()]).toString('utf8'));
-      for (const [sid, ents] of Object.entries(data)) this.mem.set(sid, new Map(Object.entries(ents).map(([n, e]) => [n, { ...e, persist: true }])));
-    } catch (e) { if (e.code !== 'ENOENT') console.error('secrets: could not read vault (starting empty):', e.message); }
+  constructor({ coordinator = null, file = path.join(DIR, 'vault.enc'), onLoaded = null, retryMs = 5000 } = {}) {
+    this.coordinator = coordinator; this.file = file; this.onLoaded = onLoaded; this.retryMs = retryMs;
+    this.mem = new Map(); this.rev = 0; // sessionKey -> Map(name -> { value, desc, at, persist })
+    this.loaded = false; this.dirty = false; this.flushing = false; this.timer = null; this.deleted = new Set(); this.warned = false; this.key = null;
+    fs.mkdirSync(TMP_DIR, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(DIR, 0o700); } catch {}
   }
+  // Reads the vault from the coordinator and merges it in (entries already in memory win); retries until the coordinator answers.
+  async load() {
+    if (this.loaded) return; if (!this.coordinator) return;
+    let r; try { r = await this.coordinator.call('vault.get', {}); } catch (e) { r = { status: 503, body: { error: e.message } }; }
+    if (r?.status !== 200) {
+      if (r?.status === 404 && !this.warned) { this.warned = true; console.warn('secrets: the coordinator has no vault plugin; saved secrets stay in memory until it does (retrying)'); }
+      else if (r?.status !== 404 && r?.status !== 503) console.error(`secrets: vault get failed (${r?.status} ${r?.body?.error || ''})`);
+      return this.retry('load');
+    }
+    this.key ||= loadKey();
+    let remote = null, imported = false;
+    if (r.body.blob) { try { remote = unseal(this.key, r.body.blob); } catch (e) { console.error(`secrets: the coordinator's vault cannot be read with this computer's key (${e.message}); starting empty (the coordinator keeps the old copy as .prev)`); } }
+    else if (fs.existsSync(this.file)) { // an older local vault: import it
+      try { const blob = fs.readFileSync(this.file, 'utf8'); for (const get of [() => this.key, legacyKeychainKey]) { const k = get(); if (!k) continue; try { remote = unseal(k, blob); imported = true; break; } catch {} } if (!imported) console.error(`secrets: could not decrypt ${this.file}; leaving it alone`); } catch (e) { console.error(`secrets: could not read ${this.file}: ${e.message}`); }
+    }
+    for (const [sid, ents] of Object.entries(remote || {})) for (const [n, e] of Object.entries(ents)) {
+      if (this.deleted.has(`${sid}\0${n}`) || this.mem.get(sid)?.has(n)) continue;
+      if (!this.mem.has(sid)) this.mem.set(sid, new Map());
+      this.mem.get(sid).set(n, { ...e, persist: true });
+    }
+    this.loaded = true; this.deleted.clear(); this.rev++;
+    if (imported) { this.dirty = true; this.afterImport = true; }
+    this.onLoaded?.();
+    if (this.dirty || imported) this.flush();
+  }
+  retry(what) { if (this.timer) return; this.timer = setTimeout(() => { this.timer = null; (what === 'load' ? this.load() : this.flush()); }, this.retryMs); this.timer.unref?.(); }
   entries(sid) { return [...(this.mem.get(sid) || [])].map(([name, e]) => ({ name, ...e })); }
   has(sid) { return !!this.mem.get(sid)?.size; }
   hasName(sid, name) { return !!this.mem.get(sid)?.has(name); }
   set(sid, name, { value, desc = '', persist = true }) {
     if (!this.mem.has(sid)) this.mem.set(sid, new Map());
-    this.mem.get(sid).set(name, { value, desc: String(desc).slice(0, 300), at: Date.now(), persist }); this.rev++; this.save();
+    this.mem.get(sid).set(name, { value, desc: String(desc).slice(0, 300), at: Date.now(), persist }); this.deleted.delete(`${sid}\0${name}`); this.rev++; this.save();
   }
-  delete(sid, name) { const m = this.mem.get(sid); if (!m?.delete(name)) return false; if (!m.size) this.mem.delete(sid); this.rev++; this.save(); return true; }
+  delete(sid, name) { const m = this.mem.get(sid); if (!m?.delete(name)) return false; if (!m.size) this.mem.delete(sid); if (!this.loaded) this.deleted.add(`${sid}\0${name}`); this.rev++; this.save(); return true; }
   copy(from, to) { // a resumed session can come back under a new session id: carry its secrets along
     const m = this.mem.get(from); if (!m || from === to) return;
     if (!this.mem.has(to)) this.mem.set(to, new Map());
     for (const [n, e] of m) if (!this.mem.get(to).has(n)) this.mem.get(to).set(n, e);
     this.rev++; this.save();
   }
-  save() {
-    const data = {};
-    for (const [sid, m] of this.mem) { const o = {}; for (const [n, e] of m) if (e.persist) o[n] = { value: e.value, desc: e.desc, at: e.at }; if (Object.keys(o).length) data[sid] = o; }
+  save() { this.dirty = true; if (this.loaded) this.flush(); } // (before the first load: uploaded right after it)
+  async flush() {
+    if (!this.coordinator || !this.loaded || this.flushing) return;
+    this.flushing = true;
     try {
-      if (!Object.keys(data).length) return void fs.rmSync(this.file, { force: true });
-      this.key ||= loadKey();
-      const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', this.key, iv);
-      const enc = Buffer.concat([c.update(JSON.stringify(data), 'utf8'), c.final()]);
-      const tmp = this.file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify({ v: 1, iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), data: enc.toString('base64') }), { mode: 0o600 });
-      fs.renameSync(tmp, this.file);
-    } catch (e) { console.error('secrets: could not save vault:', e.message); }
+      while (this.dirty) {
+        this.dirty = false;
+        const data = {};
+        for (const [sid, m] of this.mem) { const o = {}; for (const [n, e] of m) if (e.persist) o[n] = { value: e.value, desc: e.desc, at: e.at }; if (Object.keys(o).length) data[sid] = o; }
+        let r; try { r = await this.coordinator.call('vault.put', { blob: Object.keys(data).length ? seal(this.key ||= loadKey(), data) : null }); } catch (e) { r = { status: 503, body: { error: e.message } }; }
+        if (r?.status !== 200) { this.dirty = true; console.error(`secrets: could not store the vault at the coordinator (${r?.status} ${r?.body?.error || ''}); retrying`); return this.retry('flush'); }
+        if (this.afterImport) { this.afterImport = false; try { fs.renameSync(this.file, this.file + '.imported'); console.log(`secrets: imported ${this.file} into the coordinator's vault (kept as ${path.basename(this.file)}.imported)`); } catch {} }
+      }
+    } finally { this.flushing = false; }
   }
 }
 
