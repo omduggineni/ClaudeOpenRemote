@@ -1,4 +1,4 @@
-// Claude Remote coordinator (federated mode): serves the PWA and the HTTP/WebSocket API, authenticates users, and forwards everything
+// Pinwheel coordinator (federated mode): serves the PWA and the HTTP/WebSocket API, authenticates users, and forwards everything
 // to a device that dials in over wss (see device-main.mjs). It holds no run state and does not load the device core at all.
 //   BRIDGE_TOKEN / bridge/token.txt   what users (the PWA) present
 //   CR_DEVICES_FILE                   per-device credentials (default bridge/devices.json; manage with `node devices-cli.mjs add <id>`):
@@ -74,5 +74,5 @@ if (OIDC) {
 }
 const { handler, upgrade } = createCoordinator({ ...mode, pushKey, webDir: path.join(BRIDGE_DIR, '..', 'web'), loopbackOk: LOOPBACK_OK, allowedHosts: allowedHosts() });
 const binds = [...new Set(LOOPBACK_OK ? [HOST, '127.0.0.1'] : [HOST])];
-for (const h of binds) { const { server, scheme } = makeServer(handler, upgrade); server.listen(PORT, h, () => console.log(`Claude Remote coordinator listening on ${scheme}://${h}:${PORT} (devices: /device, users: /ws and /api)`)); }
+for (const h of binds) { const { server, scheme } = makeServer(handler, upgrade); server.listen(PORT, h, () => console.log(`Pinwheel coordinator listening on ${scheme}://${h}:${PORT} (devices: /device, users: /ws and /api)`)); }
 if (!OIDC && !process.env.BRIDGE_TOKEN) console.log(`User token: ${TOKEN}`); // not when it came from the environment (a container's logs would keep it)

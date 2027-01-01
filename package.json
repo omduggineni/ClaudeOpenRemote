@@ -1,7 +1,7 @@
 {
-  "name": "claude-remote",
+  "name": "pinwheel",
   "private": true,
-  "description": "Claude Code from your phone, over Tailscale (bridge + PWA)",
+  "description": "Coding agents (Claude Code, OpenCode, Antigravity) from your phone, over Tailscale (bridge + PWA)",
   "engines": { "node": ">=22" },
   "dependencies": {
     "ws": "^8.18.0"

@@ -1,4 +1,4 @@
-// Claude Remote bridge, standalone mode: exposes the local `claude` CLI to the PWA over Tailscale.
+// Pinwheel bridge, standalone mode: exposes the local `claude` CLI to the PWA over Tailscale.
 // One process wiring the two halves together directly (device <-> coordinator are in-process function calls here):
 //   device.mjs       the device core (runs, sessions, secrets, attachments): everything tied to this computer's `claude`
 //   coordinator.mjs  the network side (PWA, auth, WebSocket + HTTP front ends)
@@ -23,5 +23,5 @@ const { handler, upgrade } = createCoordinator({ device, token: TOKEN, webDir: p
 
 device.start();
 const binds = [...new Set(LOOPBACK_OK ? [HOST, '127.0.0.1'] : [HOST])];
-for (const h of binds) { const { server, scheme } = makeServer(handler, upgrade); server.listen(PORT, h, () => console.log(`Claude Remote bridge listening on ${scheme}://${h}:${PORT}`)); }
+for (const h of binds) { const { server, scheme } = makeServer(handler, upgrade); server.listen(PORT, h, () => console.log(`Pinwheel bridge listening on ${scheme}://${h}:${PORT}`)); }
 console.log(`Token: ${TOKEN}`);

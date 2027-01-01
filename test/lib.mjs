@@ -46,7 +46,7 @@ export function server(script, tag, port, fx, extraEnv = {}) {
   const dirs = { runs: path.join(WORK, 'runs-' + tag), crhome: path.join(WORK, 'cr-' + tag) };
   fs.mkdirSync(dirs.runs, { recursive: true }); fs.mkdirSync(dirs.crhome, { recursive: true });
   const env = { ...process.env, HOME: fx.home, CR_HOME: dirs.crhome, RUNS_DIR: dirs.runs, PORT: String(port), BIND_HOST: '127.0.0.1', BRIDGE_TOKEN: 'test',
-    CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), FAKE_PID_FILE: path.join(WORK, 'btw-' + tag + '.pid'), FAKE_TRIGGER: path.join(WORK, 'trigger-' + tag), SERVE_LOOPBACK: '1', ...extraEnv };
+    CR_HARNESSES: process.env.CR_HARNESSES ?? 'claude', CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), FAKE_PID_FILE: path.join(WORK, 'btw-' + tag + '.pid'), FAKE_TRIGGER: path.join(WORK, 'trigger-' + tag), SERVE_LOOPBACK: '1', ...extraEnv };
   if (env.SERVE_LOOPBACK === '0') delete env.SERVE_LOOPBACK;
   const log = fs.openSync(path.join(WORK, tag + '.log'), 'a');
   let child;
@@ -68,7 +68,7 @@ export function federated(tag, port, fx) {
   fs.mkdirSync(dirs.runs, { recursive: true }); fs.mkdirSync(dirs.crhome, { recursive: true });
   const base = { ...process.env, BIND_HOST: '127.0.0.1', PORT: String(port) };
   const cenv = { ...base, BRIDGE_TOKEN: 'test', CR_DEVICE_TOKEN: DEV_TOKEN, SERVE_LOOPBACK: '1', CR_TLS_CERT: CERT, CR_TLS_KEY: KEY, CR_DATA_DIR: path.join(WORK, 'data-' + tag) };
-  const denv = { ...base, HOME: fx.home, CR_HOME: dirs.crhome, RUNS_DIR: dirs.runs, CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), CR_COORDINATOR: `wss://127.0.0.1:${port}/device`,
+  const denv = { ...base, HOME: fx.home, CR_HOME: dirs.crhome, RUNS_DIR: dirs.runs, CR_HARNESSES: process.env.CR_HARNESSES ?? 'claude', CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), CR_COORDINATOR: `wss://127.0.0.1:${port}/device`,
     CR_DEVICE_TOKEN: DEV_TOKEN, CR_CA_FILE: CERT, FAKE_PID_FILE: path.join(WORK, 'btw-' + tag + '.pid'), FAKE_TRIGGER: path.join(WORK, 'trigger-' + tag) };
   const spawnP = (script, env, name) => { const log = fs.openSync(path.join(WORK, `${tag}-${name}.log`), 'a'); const child = spawn(process.execPath, [path.join(BRIDGE, script)], { cwd: BRIDGE, env, stdio: ['ignore', log, log] }); child.name = name; return child; };
   const s = { base: `https://127.0.0.1:${port}`, pidFile: denv.FAKE_PID_FILE, trigger: denv.FAKE_TRIGGER, dirs, coord: null, dev: null, federated: true, DEV_TOKEN,

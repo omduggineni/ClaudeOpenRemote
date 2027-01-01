@@ -16,7 +16,7 @@ run('coordinator-main.mjs', { BIND_HOST: '127.0.0.1', PORT: String(PORT), SERVE_
 await sleep(800);
 for (const [tag, who, home] of [['alice', IDENTITIES.alice, fx.home], ['bob', IDENTITIES.alice2, bobHome]]) { // (both computers belong to alice's account)
   idp.who = who; const runs = path.join(WORK, 'runs-bo-' + tag), cr = path.join(WORK, 'cr-bo-' + tag); fs.mkdirSync(runs, { recursive: true }); fs.mkdirSync(cr, { recursive: true });
-  run('device-main.mjs', { HOME: home, CR_HOME: cr, RUNS_DIR: runs, CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), CR_COORDINATOR: `ws://127.0.0.1:${PORT}/device`, CR_INSECURE_WS: '1', CR_DEVICE_NAME: tag === 'alice' ? 'Alice Mac' : 'Work PC', FAKE_TRIGGER: path.join(WORK, 'trigger-bo-' + tag) }, 'dev-' + tag);
+  run('device-main.mjs', { HOME: home, CR_HOME: cr, RUNS_DIR: runs, CR_HARNESSES: process.env.CR_HARNESSES ?? 'claude', CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), CR_COORDINATOR: `ws://127.0.0.1:${PORT}/device`, CR_INSECURE_WS: '1', CR_DEVICE_NAME: tag === 'alice' ? 'Alice Mac' : 'Work PC', FAKE_TRIGGER: path.join(WORK, 'trigger-bo-' + tag) }, 'dev-' + tag);
   await sleep(1500);
 }
 idp.who = IDENTITIES.alice;

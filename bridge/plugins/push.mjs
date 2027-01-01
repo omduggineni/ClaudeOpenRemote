@@ -33,7 +33,8 @@ function writeJson(file, data) {
 }
 const clip = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 
-export default function createPushPlugin({ runs }) {
+export default function createPushPlugin({ runs, harness }) {
+  const who = (run) => (run.harness && run.harness !== 'claude' ? harness?.(run.harness)?.name || 'The agent' : 'Claude');
   const VAPID_FILE = process.env.CR_PUSH_VAPID_FILE || path.join(DIR, 'push-vapid.json');
   const SUBS_FILE = path.join(DIR, 'push-subs.json');
   const subject = process.env.CR_PUSH_SUBJECT || 'mailto:claude-remote@example.com';
@@ -63,11 +64,11 @@ export default function createPushPlugin({ runs }) {
   function notification(run, e) {
     const where = clip(path.basename(run.cwd || '') || host, 40);
     switch (e.kind) {
-      case 'permission': return { title: `Approve ${clip(e.tool, 40)}? · ${where}`, body: 'Claude is waiting for your permission.', tag: `p-${e.requestId}`, urgency: 'high' };
-      case 'question': return { title: `Claude has a question · ${where}`, body: clip(e.questions?.[0]?.question, 140) || 'Claude is waiting for your answer.', tag: `q-${e.requestId}`, urgency: 'high' };
-      case 'secret': return { title: `Claude asks for $${clip(e.name, 40)} · ${where}`, body: clip(e.description, 140) || 'Open the chat to enter it.', tag: `s-${e.requestId}`, urgency: 'high' };
-      case 'done': return { title: `${e.isError ? 'Claude stopped with an error' : 'Claude finished'} · ${where}`, body: clip(e.text, 160) || 'Done.', tag: `d-${run.id}` };
-      case 'error': return { title: `Claude failed · ${where}`, body: clip(e.text, 160), tag: `d-${run.id}` };
+      case 'permission': return { title: `Approve ${clip(e.tool, 40)}? · ${where}`, body: `${who(run)} is waiting for your permission.`, tag: `p-${e.requestId}`, urgency: 'high' };
+      case 'question': return { title: `${who(run)} has a question · ${where}`, body: clip(e.questions?.[0]?.question, 140) || `${who(run)} is waiting for your answer.`, tag: `q-${e.requestId}`, urgency: 'high' };
+      case 'secret': return { title: `${who(run)} asks for $${clip(e.name, 40)} · ${where}`, body: clip(e.description, 140) || 'Open the chat to enter it.', tag: `s-${e.requestId}`, urgency: 'high' };
+      case 'done': return { title: `${e.isError ? `${who(run)} stopped with an error` : `${who(run)} finished`} · ${where}`, body: clip(e.text, 160) || 'Done.', tag: `d-${run.id}` };
+      case 'error': return { title: `${who(run)} failed · ${where}`, body: clip(e.text, 160), tag: `d-${run.id}` };
       default: return null;
     }
   }

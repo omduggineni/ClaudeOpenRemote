@@ -16,6 +16,6 @@ run('coordinator-main.mjs', { BIND_HOST: '127.0.0.1', PORT: String(PORT), BRIDGE
 await sleep(800);
 for (const [id, home] of [['alpha', fx.home], ['beta', betaHome]]) {
   const runs = path.join(WORK, 'runs-bm-' + id), cr = path.join(WORK, 'cr-bm-' + id); fs.mkdirSync(runs, { recursive: true }); fs.mkdirSync(cr, { recursive: true });
-  run('device-main.mjs', { HOME: home, CR_HOME: cr, RUNS_DIR: runs, CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), CR_COORDINATOR: `wss://127.0.0.1:${PORT}/device`, CR_DEVICE_TOKEN: TOK[id], CR_CA_FILE: CERT, FAKE_TRIGGER: path.join(WORK, 'trigger-bm-' + id) }, 'dev-' + id);
+  run('device-main.mjs', { HOME: home, CR_HOME: cr, RUNS_DIR: runs, CR_HARNESSES: process.env.CR_HARNESSES ?? 'claude', CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), CR_COORDINATOR: `wss://127.0.0.1:${PORT}/device`, CR_DEVICE_TOKEN: TOK[id], CR_CA_FILE: CERT, FAKE_TRIGGER: path.join(WORK, 'trigger-bm-' + id) }, 'dev-' + id);
 }
 console.log('READY https://127.0.0.1:' + PORT + '/ token=test'); setInterval(() => {}, 1e6);

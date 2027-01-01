@@ -1,4 +1,4 @@
-// Claude Remote device (federated mode): the part that runs on each computer. It has no web UI, no HTTP listener and no user
+// Pinwheel device (federated mode): the part that runs on each computer. It has no web UI, no HTTP listener and no user
 // authentication of its own: it dials out to a coordinator over wss and answers that coordinator's requests (the same protocol the
 // browser speaks, web/rpc.mjs). Runs keep going if the link drops; it reconnects with backoff.
 //   CR_COORDINATOR    wss://host/device   (required; plain ws:// is refused unless CR_INSECURE_WS=1)
@@ -59,7 +59,7 @@ if (TOKEN) {
   };
   login();
 }
-console.log(`Claude Remote device (${NAME}) dialling ${URL_}`);
+console.log(`Pinwheel device (${NAME}) dialling ${URL_}`);
 // A device lives until it is stopped. The link's reconnect timers are unref'd (web/rpc.mjs is shared with the PWA), so without this the
 // process would exit as soon as the coordinator went away, unless something else (a plugin's socket) happened to hold the event loop.
 setInterval(() => {}, 1 << 30);

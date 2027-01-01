@@ -28,7 +28,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mergeRows } from './sessions-merge.mjs';
 
 const OPS = new Set(['sessions', 'session', 'info', 'status']);
-const UUID = /^[0-9a-f-]{36}$/i;
+const UUID = /^(?:[0-9a-f-]{36}|[a-z][a-z0-9-]*:[\w.-]{1,128})$/i; // session ids: Claude Code UUIDs, or `<harness>:<id>` (see harnesses.mjs)
 const OWNER = /^[A-Za-z0-9]{1,64}$/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const TOUCH_MS = 60_000;          // a page's "last used" is refreshed at most this often (reads should not cause writes)

@@ -1,8 +1,8 @@
-// Claude Remote PWA — talks to the bridge on the same origin (Tailscale-only).
+// Pinwheel PWA — talks to the bridge on the same origin (Tailscale-only). Drives Claude Code, OpenCode, Antigravity, ... ("harnesses").
 const $app = document.getElementById('app');
 const LS = localStorage;
 const S = {
-  token: LS.token || '', model: LS.model || 'sonnet', effort: LS.effort || 'medium', perm: LS.perm || 'acceptEdits', folder: LS.folder || '',
+  token: LS.token || '', model: LS.model || 'sonnet', effort: LS.effort || 'medium', perm: LS.perm || 'acceptEdits', folder: LS.folder || '', harness: LS.harness || 'claude',
   info: null, sessions: [], online: false, query: '', searching: false,
   dev: LS.dev || '', devices: [], // the computer (device) whose sessions the home screen shows; '' = whatever the coordinator's default is
   chat: null, // {sessionId, cwd, msgs:[], running, reqId, error, pending:[]}
@@ -11,6 +11,20 @@ const S = {
 const MODELS = { sonnet: 'Sonnet 5.5', opus: 'Opus 5.5', haiku: 'Haiku 5.5' };
 const EFFORTS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
 const PERMS = { acceptEdits: 'Accept edits', auto: 'Auto', plan: 'Plan mode', default: 'Ask for everything', bypassPermissions: 'Bypass all (dangerous)' };
+// ---- harnesses: the device lists them in info.harnesses (absent = Claude Code only). A session's harness is in its id: bare UUID = Claude
+// Code, otherwise `<harness>:<id>`. Each harness has its own model choice (Claude Code keeps the old `model` key).
+const CLAUDE_H = { id: 'claude', name: 'Claude Code', color: '#D97757', models: Object.entries(MODELS).map(([id, name]) => ({ id, name })), features: { btw: true, effort: true, questions: true } };
+const harnesses = () => (S.info?.harnesses?.length ? S.info.harnesses : [CLAUDE_H]);
+const multiH = () => harnesses().length > 1;
+const hOf = (id) => harnesses().find((h) => h.id === id) || (id === 'claude' ? CLAUDE_H : { id, name: id, color: '#8a8a8e', models: [], features: {} });
+const sidHarness = (sid) => (typeof sid === 'string' && /^[a-z][a-z0-9-]*:/.test(sid) ? sid.slice(0, sid.indexOf(':')) : 'claude');
+const newHarness = () => (harnesses().some((h) => h.id === S.harness) ? S.harness : harnesses()[0].id);
+const chatHarness = (c) => (c?.sessionId ? sidHarness(c.sessionId) : c?.harness || newHarness());
+const curH = () => hOf(S.chat ? chatHarness(S.chat) : newHarness());
+const modelKey = (h) => (h === 'claude' ? 'model' : 'model:' + h);
+const modelOf = (h) => (h === 'claude' ? S.model : LS[modelKey(h)] || ''); // '' = the harness's own default
+const modelsOf = (h) => (h === 'claude' ? MODELS : Object.fromEntries(hOf(h).models.map((m) => [m.id, m.name])));
+const hDot = (h, cls = 'hdot') => `<span class="${cls}" style="background:${esc(h.color)}" title="${esc(h.name)}"></span>`;
 const save = (k, v) => { S[k] = v; LS[k] = v; if (k === 'folder' && S.dev) LS['folder:' + S.dev] = v; };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const base = (p) => (p || '').split('/').filter(Boolean).pop() || '/';
@@ -65,7 +79,7 @@ async function loadAll() {
 async function refresh() {
   await refreshDevices();
   const all = loadAll(), dev = S.dev;
-  try { const [i, s] = await Promise.all([api('/api/info'), api('/api/sessions')]); if (dev !== S.dev) return; S.info = i; S.sessions = s; S.online = !S.devices.length || devOn(dev); // (the user may have switched computers meanwhile; a coordinator that caches history answers for an offline computer too: shown as offline)
+  try { const [i, s] = await Promise.all([api('/api/info'), api('/api/sessions')]); if (dev !== S.dev) return; S.info = i; S.sessions = s; { const o = document.getElementById('opts'); if (o) o.innerHTML = optsLabel(); } /* (harnesses are known now) */ S.online = !S.devices.length || devOn(dev); // (the user may have switched computers meanwhile; a coordinator that caches history answers for an offline computer too: shown as offline)
     if (!S.folder || !i.folders.includes(S.folder)) save('folder', i.folders[0] || ''); }
   catch { if (dev === S.dev) S.online = false; }
   await all;
@@ -194,16 +208,16 @@ function render() {
 }
 
 async function renderSetup() {
-  $app.innerHTML = `<div class="setup"><h1>Claude Remote</h1></div>`;
+  $app.innerHTML = `<div class="setup"><h1>Pinwheel</h1></div>`;
   let cfg = null; try { cfg = await (await fetch('/auth/config')).json(); } catch {}
   if (S.token) return; // signed in while we were asking
   if (cfg?.mode === 'oidc') { // this coordinator signs people in with tsidp (a Tailscale account); there is no token to type
-    $app.innerHTML = `<div class="setup"><h1>Claude Remote</h1>
+    $app.innerHTML = `<div class="setup"><h1>Pinwheel</h1>
       <p>Sign in with your Tailscale account to reach your computers.</p>
       <a class="go" id="go" href="/auth/login">Sign in with Tailscale</a><p id="err"></p></div>`;
     return;
   }
-  $app.innerHTML = `<div class="setup"><h1>Claude Remote</h1>
+  $app.innerHTML = `<div class="setup"><h1>Pinwheel</h1>
     <p>Connected to <b>${esc(location.host)}</b>. Enter the bridge token printed by <code>run-bridge.sh</code> on your Mac.</p>
     <input id="tok" type="password" placeholder="Bridge token" autocapitalize="off" autocorrect="off">
     <button class="go" id="go">Connect</button><p id="err"></p></div>`;
@@ -242,17 +256,25 @@ const ICON = {
   stop: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
   chev: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
 };
-const optsLabel = () => `<span>${esc(MODELS[S.model])}</span><em>${esc(EFFORTS[S.effort])}</em>${ICON.chev}`;
+const optsLabel = () => {
+  const h = curH(), m = modelsOf(h.id)[modelOf(h.id)] || (h.id === 'claude' ? MODELS.sonnet : 'Default model');
+  return `${multiH() ? hDot(h) : ''}<span>${esc(m)}</span>${h.features?.effort ? `<em>${esc(EFFORTS[S.effort])}</em>` : ''}${ICON.chev}`;
+};
 const voiceStatus = () => (S.voice.on ? (S.voice.listening ? '🎙 Listening…' : S.chat?.running ? '💭 Thinking…' : '🔊 Voice mode on') : '');
 
 // bottom sheet for model / effort / permissions
 function openOptions() {
   const sec = (title, key, map) => `<div class="sec"><h4>${title}</h4>${Object.entries(map).map(([k, v]) => `<button class="opt ${S[key] === k ? 'sel' : ''}" data-k="${key}" data-v="${esc(k)}"><span>${esc(v)}</span><i>✓</i></button>`).join('')}</div>`;
   const el = document.createElement('div'); el.className = 'sheetbg';
-  el.innerHTML = `<div class="sheet"><div class="grab"></div>${sec('Model', 'model', MODELS)}${sec('Effort', 'effort', EFFORTS)}${sec('Permissions', 'perm', PERMS)}</div>`;
+  const h = curH(), canPick = multiH() && !S.chat?.sessionId; // a session stays with the harness it was started in
+  const hsec = canPick ? `<div class="sec"><h4>Agent</h4>${harnesses().map((x) => `<button class="opt ${x.id === h.id ? 'sel' : ''}" data-k="harness" data-v="${esc(x.id)}"><span>${hDot(x)}${esc(x.name)}</span><i>✓</i></button>`).join('')}</div>` : '';
+  const models = h.id === 'claude' ? MODELS : { '': 'Default', ...modelsOf(h.id) };
+  const msec = `<div class="sec"><h4>Model${multiH() ? ` (${esc(h.name)})` : ''}</h4>${Object.entries(models).map(([k, v]) => `<button class="opt ${modelOf(h.id) === k ? 'sel' : ''}" data-k="${esc(modelKey(h.id))}" data-v="${esc(k)}"><span>${esc(v)}</span><i>✓</i></button>`).join('')}</div>`;
+  el.innerHTML = `<div class="sheet"><div class="grab"></div>${hsec}${msec}${h.features?.effort ? sec('Effort', 'effort', EFFORTS) : ''}${sec('Permissions', 'perm', PERMS)}</div>`;
   el.onclick = (e) => {
     const b = e.target.closest('.opt');
-    if (b) { save(b.dataset.k, b.dataset.v); b.parentElement.querySelectorAll('.opt').forEach((x) => x.classList.toggle('sel', x === b)); const o = document.getElementById('opts'); if (o) o.innerHTML = optsLabel(); }
+    if (b && b.dataset.k === 'harness') { save('harness', b.dataset.v); if (S.chat && !S.chat.sessionId) S.chat.harness = b.dataset.v; S.cmdsFor = null; el.remove(); openOptions(); const o = document.getElementById('opts'); if (o) o.innerHTML = optsLabel(); }
+    else if (b) { save(b.dataset.k, b.dataset.v); b.parentElement.querySelectorAll('.opt').forEach((x) => x.classList.toggle('sel', x === b)); const o = document.getElementById('opts'); if (o) o.innerHTML = optsLabel(); }
     else if (e.target === el) el.remove();
   };
   document.body.appendChild(el);
@@ -310,6 +332,7 @@ function routeSend(t, onSend) {
   if (S.images.length) return alert('Images can only be attached to a regular message, not a /' + cmd + ' command.');
   const c = S.chat, note = (x) => { if (c) { c.msgs.push({ r: 's', t: x }); renderChat(true); } else alert(x); };
   if (cmd === 'btw') {
+    if (!curH().features?.btw) return note(`/btw is not available for ${curH().name}.`);
     if (!arg) return note('Usage: /btw <question>');
     return c ? btw(c, arg) : alert('/btw asks a side question about the current session. Open a session first.');
   }
@@ -318,9 +341,10 @@ function routeSend(t, onSend) {
     if (c) { c.sessionId = null; c.msgs = []; c.pending = []; c.error = null; c.lastSeq = 0; c.reqId = null; renderChat(); return note('Started a new conversation.'); }
     return;
   }
-  const map = cmd === 'model' ? MODELS : EFFORTS, key = cmd;
+  if (cmd === 'effort' && !curH().features?.effort) return note(`${curH().name} has no effort setting.`);
+  const map = cmd === 'model' ? modelsOf(curH().id) : EFFORTS, key = cmd === 'model' ? modelKey(curH().id) : cmd;
   const hit = Object.keys(map).find((k) => k === arg.toLowerCase() || map[k].toLowerCase() === arg.toLowerCase());
-  if (!hit) return note(`/${cmd} ${Object.keys(map).join(' | ')}  (now: ${S[key]})`);
+  if (!hit) return note(`/${cmd} ${Object.keys(map).join(' | ')}  (now: ${(cmd === 'model' ? modelOf(curH().id) : S[key]) || 'default'})`);
   save(key, hit); const o = document.getElementById('opts'); if (o) o.innerHTML = optsLabel();
   note(`${cmd === 'model' ? 'Model' : 'Effort'} set to ${map[hit]}.`);
 }
@@ -333,8 +357,8 @@ async function btw(c, question) {
   b.loading = false; if (S.chat === c) renderChat(true);
 }
 async function loadCommands() {
-  const dev = S.chat ? S.chat.dev : S.dev, key = (dev || '') + '\0' + (S.chat?.cwd || S.folder); if (S.cmdsFor === key) return false; S.cmdsFor = key;
-  try { S.cmds = await api('/api/commands?cwd=' + encodeURIComponent(S.chat?.cwd || S.folder || ''), undefined, dev); return true; } catch { S.cmdsFor = null; return false; }
+  const dev = S.chat ? S.chat.dev : S.dev, key = (dev || '') + '\0' + (S.chat?.cwd || S.folder) + '\0' + curH().id; if (S.cmdsFor === key) return false; S.cmdsFor = key;
+  try { S.cmds = await api('/api/commands?cwd=' + encodeURIComponent(S.chat?.cwd || S.folder || '') + (curH().id !== 'claude' ? '&harness=' + encodeURIComponent(curH().id) : ''), undefined, dev); return true; } catch { S.cmdsFor = null; return false; }
 }
 function updateSlash(ta, grow) {
   const bar = document.getElementById('slashbar'); if (!bar) return;
@@ -357,7 +381,8 @@ const inFolder = (cwd, f) => !f || cwd === f || (cwd || '').startsWith(f + '/');
 const rowMatches = (s) => (!S.filters.dev || s.device === S.filters.dev) && inFolder(s.cwd, S.filters.cwd) && (!S.query || s.title.toLowerCase().includes(S.query.toLowerCase()));
 function rowHTML(s) {
   const tag = S.devices.length > 1 && (s.deviceName || devName(s.device)) ? `<span class="devtag-i">${esc(s.deviceName || devName(s.device))}</span> · ` : '';
-  return `<button class="sess ${s.running ? 'live' : ''} ${s.offline ? 'off' : ''}" data-id="${esc(s.id)}" data-cwd="${esc(s.cwd || '')}" data-dev="${esc(s.device || '')}"><b>${s.running ? `<i class="live-dot ${s.waiting ? 'wait' : ''}"></i>` : ''}${esc(s.title)}</b><small>${s.running ? `<span class="live-tag ${s.waiting ? 'wait' : ''}">${s.waiting ? 'Needs approval' : 'Running'}</span> · ` : ''}${tag}${esc(base(s.cwd))} · ${new Date(s.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</small></button>`;
+  const hd = multiH() || sidHarness(s.id) !== 'claude' ? hDot(hOf(sidHarness(s.id))) : '';
+  return `<button class="sess ${s.running ? 'live' : ''} ${s.offline ? 'off' : ''}" data-id="${esc(s.id)}" data-cwd="${esc(s.cwd || '')}" data-dev="${esc(s.device || '')}"><b>${s.running ? `<i class="live-dot ${s.waiting ? 'wait' : ''}"></i>` : ''}${hd}${esc(s.title)}</b><small>${s.running ? `<span class="live-tag ${s.waiting ? 'wait' : ''}">${s.waiting ? 'Needs approval' : 'Running'}</span> · ` : ''}${tag}${esc(base(s.cwd))} · ${new Date(s.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</small></button>`;
 }
 function sessionsHTML() {
   const rows = unified() ? S.all.filter(rowMatches) : S.sessions.filter((s) => !S.query || s.title.toLowerCase().includes(S.query.toLowerCase())).map((s) => ({ ...s, device: S.dev }));
@@ -368,7 +393,7 @@ function hitsHTML() {
   if (!S.hits || (S.query || '').trim().length < 2) return '';
   const note = S.indexing && S.indexing.total && S.indexing.done < S.indexing.total ? `<div class="note">Indexing history… ${S.indexing.done}/${S.indexing.total} chats searchable</div>` : '';
   const rows = S.hits.map((h) => `<button class="sess hit ${h.offline ? 'off' : ''}" data-id="${esc(h.id)}" data-cwd="${esc(h.cwd || '')}" data-dev="${esc(h.device)}"><b>${esc(h.title)}</b>`
-    + h.hits.map((x) => `<small class="snip">${x.role === 'user' ? 'You' : x.role === 'tool' ? 'Tool' : 'Claude'}: ${mark(x.snippet)}</small>`).join('')
+    + h.hits.map((x) => `<small class="snip">${x.role === 'user' ? 'You' : x.role === 'tool' ? 'Tool' : esc(hOf(sidHarness(h.id)).name)}: ${mark(x.snippet)}</small>`).join('')
     + `<small>${S.devices.length > 1 ? `<span class="devtag-i">${esc(h.deviceName)}</span> · ` : ''}${esc(base(h.cwd))} · ${new Date(h.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</small></button>`).join('');
   return `<div class="label">Matches in chats</div>${note}${rows || '<div class="note">Nothing found in any chat</div>'}`;
 }
@@ -459,7 +484,7 @@ function setToolResult(c, parent, id, res, err) {
 
 async function openChat(sessionId, cwd, initial, dev) { // `dev`: the computer the session is on (a row of the all-computers list); default the home screen's
   if (!S.dev && !S.devices.length) await refreshDevices(); // pin the chat to a computer now: its calls must not follow a default that can change
-  const c = (S.chat = { dev: dev || S.dev, sessionId, cwd, msgs: [], running: false, pending: [], questions: [], error: null, lastSeq: 0, reqId: null });
+  const c = (S.chat = { dev: dev || S.dev, sessionId, harness: sessionId ? sidHarness(sessionId) : newHarness(), cwd, msgs: [], running: false, pending: [], questions: [], error: null, lastSeq: 0, reqId: null });
   renderChat();
   if (sessionId) {
     try {
@@ -493,7 +518,7 @@ function msgsHTML() {
 
 // Build the chat screen once; afterwards only the message list is updated so the input box keeps its text, focus and keyboard.
 function renderChat(keepScroll) { return document.getElementById('msgs') ? updateMsgs(keepScroll) : buildChat(); }
-const chatTitleHTML = (c) => esc(base(c.cwd)) + (S.devices.length > 1 && devName(c.dev) ? `<small class="devtag">${esc(devName(c.dev))}</small>` : '');
+const chatTitleHTML = (c) => (multiH() || chatHarness(c) !== 'claude' ? hDot(hOf(chatHarness(c))) : '') + esc(base(c.cwd)) + (S.devices.length > 1 && devName(c.dev) ? `<small class="devtag">${esc(devName(c.dev))}</small>` : '');
 function buildChat() {
   const c = S.chat;
   $app.innerHTML = `<div class="screen"><div class="chat-head"><button class="circle sm" id="back" aria-label="Back">‹</button><b>${chatTitleHTML(c)}</b>${extButtonHTML()}</div>
@@ -536,7 +561,7 @@ function questionHTML(q) {
       <input class="qother" data-q="${i}" placeholder="Other…" value="${esc(st.other[i] || '')}"></div>`;
   }).join('');
   const ready = q.questions.every((qq, i) => st.sel[i]?.size || (st.other[i] || '').trim());
-  return `<div class="perm qcard" data-rid="${esc(q.requestId)}"><h3>Claude has a question</h3>${body}
+  return `<div class="perm qcard" data-rid="${esc(q.requestId)}"><h3>${esc(curH().name)} has a question</h3>${body}
     <div class="acts"><button class="allow" data-act="submit" ${ready ? '' : 'disabled'}>Submit</button><button class="deny" data-act="dismiss">Skip</button></div></div>`;
 }
 function wireQuestions(root) {
@@ -634,8 +659,9 @@ async function sendChat(prompt) {
   const images = S.images; S.images = []; renderThumbs();
   // client-chosen run id: if the POST response is lost, retrying with the same id re-attaches instead of starting a second run
   const id = newId();
+  const h = chatHarness(c); c.harness = h;
   c.msgs.push({ r: 'u', t: prompt, imgs: images.map((i) => i.url) }); c.error = null; c.lastSeq = 0; c.reqId = id; c.gotEvent = false; c.attached = false; c.offlineTries = 0;
-  await streamRun(streamOpener('chat', { id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: S.model, effort: S.effort, permissionMode: S.perm, caps: ['question'], extensions: EXT_IDS }, c.dev));
+  await streamRun(streamOpener('chat', { id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: modelOf(h) || undefined, effort: S.effort, permissionMode: S.perm, ...(h !== 'claude' ? { harness: h } : {}), caps: ['question'], extensions: EXT_IDS }, c.dev));
 }
 
 async function streamRun(open) {
@@ -746,7 +772,7 @@ function listen() {
 }
 function askPermByVoice(p) {
   permAsk = p; rec?.stop();
-  speak(`Claude wants to use ${p.tool}. ${p.description || p.input}. Say allow, always allow, or deny.`, () => listen());
+  speak(`${curH().name} wants to use ${p.tool}. ${p.description || p.input}. Say allow, always allow, or deny.`, () => listen());
 }
 function handlePermAnswer(t) {
   const p = permAsk; t = t.toLowerCase(); if (!p) return;

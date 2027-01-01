@@ -1,6 +1,6 @@
 {
-  "name": "Claude Remote",
-  "short_name": "Claude",
+  "name": "Pinwheel",
+  "short_name": "Pinwheel",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

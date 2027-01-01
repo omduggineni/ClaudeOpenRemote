@@ -39,7 +39,7 @@ const stopCoord = async () => { coord?.kill('SIGTERM'); await sleep(300); };
 const devProcs = {};
 function startDevice(id, extra = {}) {
   const dirs = { runs: path.join(WORK, 'runs-' + id), crhome: path.join(WORK, 'cr-' + id) }; for (const d of Object.values(dirs)) fs.mkdirSync(d, { recursive: true });
-  devProcs[id] = spawnNode('device-main.mjs', { HOME: homes[id], CR_HOME: dirs.crhome, RUNS_DIR: dirs.runs, CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), CR_COORDINATOR: `${WSU}/device`, CR_DEVICE_TOKEN: TOK[id], CR_DEVICE_NAME: 'Name of ' + id,
+  devProcs[id] = spawnNode('device-main.mjs', { HOME: homes[id], CR_HOME: dirs.crhome, RUNS_DIR: dirs.runs, CR_HARNESSES: process.env.CR_HARNESSES ?? 'claude', CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), CR_COORDINATOR: `${WSU}/device`, CR_DEVICE_TOKEN: TOK[id], CR_DEVICE_NAME: 'Name of ' + id,
     CR_CA_FILE: CERT, FAKE_PID_FILE: path.join(WORK, `btw-${id}.pid`), FAKE_TRIGGER: path.join(WORK, 'trigger-' + id), ...extra }, 'dev-' + id);
   return devProcs[id];
 }

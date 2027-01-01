@@ -1,5 +1,5 @@
 // Push extension (PWA side of bridge/plugins/push.mjs): turns on Web Push for this browser and registers the subscription with the
-// computers, so they can notify the phone when Claude needs an answer or has finished, even with the app closed. sw.js shows the
+// computers, so they can notify the phone when an agent needs an answer or has finished, even with the app closed. sw.js shows the
 // notifications and opens the chat when one is tapped. While the app is visible it tells the computers which chat is on screen
 // (pushPresence), so that chat is not notified. Listed in web/ext/index.mjs; see app.js ("extensions") for the host API.
 //
@@ -67,7 +67,7 @@ export default function pushExtension({ call, esc, state }) {
     const frame = (inner, acts) => { d.innerHTML = `<div class="sbox"><h3>🔔 Notifications</h3>${inner}<div class="acts">${acts}<button data-close>Close</button></div></div>`; d.querySelector('[data-close]').onclick = () => d.remove(); };
     if (!supported()) {
       const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-      return frame(`<div class="sdesc">${ios ? 'On iPhone and iPad, notifications only work in the installed app: tap Share, then <b>Add to Home Screen</b>, and open Claude Remote from there.' : 'This browser does not support Web Push here (it needs a secure page and a service worker).'}</div>`, '');
+      return frame(`<div class="sdesc">${ios ? 'On iPhone and iPad, notifications only work in the installed app: tap Share, then <b>Add to Home Screen</b>, and open Pinwheel from there.' : 'This browser does not support Web Push here (it needs a secure page and a service worker).'}</div>`, '');
     }
     async function draw(note = '') {
       frame('<div class="sdesc">Checking…</div>', '');
@@ -85,7 +85,7 @@ export default function pushExtension({ call, esc, state }) {
       };
       const perm = Notification.permission, on = !!s && rows.some((r) => r.st?.subscribed);
       frame(`${rows.map(line).join('')}${perm === 'denied' ? '<div class="sdesc">Notifications are blocked for this app in the system settings.</div>' : ''}${note ? `<div class="sdesc">${esc(note)}</div>` : ''}
-        <div class="snote">You get a notification when Claude asks for permission, a question or a secret, and when it finishes, except for the chat you have open.</div>`,
+        <div class="snote">You get a notification when an agent asks for permission, a question or a secret, and when it finishes, except for the chat you have open.</div>`,
         `${on ? '<button class="allow" data-test>Send test</button><button class="deny" data-off>Turn off</button>' : `<button class="allow" data-on ${perm === 'denied' ? 'disabled' : ''}>Turn on</button>`}`);
       d.querySelector('[data-on]')?.addEventListener('click', () => turnOn(rows, primary).then(draw, (e) => draw(e.message)));
       d.querySelector('[data-off]')?.addEventListener('click', () => turnOff(rows).then(() => draw(), (e) => draw(e.message)));

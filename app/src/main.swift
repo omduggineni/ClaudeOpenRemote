@@ -22,7 +22,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         token = (try? String(contentsOfFile: root + "/bridge/token.txt", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 300), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        win.title = "Claude Remote Bridge"; win.center(); win.delegate = self; win.isReleasedWhenClosed = false
+        win.title = "Pinwheel Bridge"; win.center(); win.delegate = self; win.isReleasedWhenClosed = false
         label.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         label.isSelectable = true
         func btn(_ t: String, _ a: Selector) -> NSButton { let b = NSButton(title: t, target: self, action: a); b.bezelStyle = .rounded; return b }

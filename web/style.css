@@ -210,3 +210,7 @@ html,body{max-width:100%;overflow-x:hidden}
 .tool details,.tool{overflow:hidden}
 .xmenu{position:fixed;z-index:60;min-width:200px;background:var(--card);border:1px solid var(--stroke);border-radius:16px;padding:6px;box-shadow:0 8px 30px rgba(0,0,0,.5)}
 .xmenu button{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:11px 12px;border-radius:11px;font-size:15px}.xmenu button:active,.xmenu button:hover{background:var(--pill)}.xmenu .xi{width:22px;text-align:center}
+
+/* harness dot (Pinwheel: one colour per agent harness, as on the icon blades) */
+.hdot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;flex-shrink:0;box-shadow:0 0 0 1px rgba(0,0,0,.35)}
+.opt .hdot{width:10px;height:10px;margin-right:10px}

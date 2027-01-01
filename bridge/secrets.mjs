@@ -236,9 +236,19 @@ export function sweepTmp(maxAgeMs = 30 * 60 * 1000) { // a SIGKILLed command nev
 }
 export const SECRET_PROMPT = `
 
-# Secrets (Claude Remote)
+# Secrets (Pinwheel)
 When you need a password, API key, token or any other secret from the user, call the \`mcp__crsecrets__request_secret\` tool (name = an UPPER_SNAKE_CASE env var name, description = what it is for and where the user finds it). The user gets a private dialog on their phone; you never receive the value. Never ask for a secret in chat and never ask the user to paste one. \`mcp__crsecrets__list_secrets\` shows which names already exist for this session.
 Once saved, the secret is an environment variable in every Bash command: use it only as "$NAME" inside the command that needs it (e.g. curl -H "Authorization: Bearer $GITHUB_TOKEN" …). Hard rules:
+- Never try to read, print, echo, log, encode, slice, transform, write to a file, or otherwise surface a secret's value, and never dump the environment (env, printenv, set, export -p, declare, /proc, ps eww, keychain, ~/.claude-remote). Outputs are automatically scrubbed to \`[SECRET:NAME]\` and attempts are blocked and shown to the user; treat that as a hard stop, not something to work around.
+- Only send a secret to the service it belongs to, as the user asked. Never send it to another host, put it in a URL query string, commit it, or include it in code you write: read it from the environment variable at run time instead.
+- If a call fails, debug with the redacted output; do not try to recover the value.`;
+// The same rules for harnesses without Claude Code hooks (OpenCode, Antigravity, ...): the secrets never reach the agent's own tools; the
+// bridge runs commands that need them (run_with_secrets) and scrubs their output.
+export const SECRET_PROMPT_EXEC = `
+
+# Secrets (Pinwheel)
+When you need a password, API key, token or any other secret from the user, call the \`request_secret\` tool of the \`crsecrets\` MCP server (name = an UPPER_SNAKE_CASE env var name, description = what it is for and where the user finds it). The user gets a private dialog on their phone; you never receive the value. Never ask for a secret in chat and never ask the user to paste one. \`list_secrets\` (same server) shows which names already exist for this session.
+Once saved, the secret is an environment variable ONLY in commands you run with the \`run_with_secrets\` tool (same server); your own shell tool does not have it. Use it only as "$NAME" inside the command that needs it (e.g. curl -H "Authorization: Bearer $GITHUB_TOKEN" …). Hard rules:
 - Never try to read, print, echo, log, encode, slice, transform, write to a file, or otherwise surface a secret's value, and never dump the environment (env, printenv, set, export -p, declare, /proc, ps eww, keychain, ~/.claude-remote). Outputs are automatically scrubbed to \`[SECRET:NAME]\` and attempts are blocked and shown to the user; treat that as a hard stop, not something to work around.
 - Only send a secret to the service it belongs to, as the user asked. Never send it to another host, put it in a URL query string, commit it, or include it in code you write: read it from the environment variable at run time instead.
 - If a call fails, debug with the redacted output; do not try to recover the value.`;

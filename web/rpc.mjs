@@ -1,4 +1,4 @@
-// Claude Remote RPC over one WebSocket. Isomorphic: the PWA (browser), the coordinator and the device (Node) all run this file.
+// Pinwheel RPC over one WebSocket. Isomorphic: the PWA (browser), the coordinator and the device (Node) all run this file.
 //
 // It is the device interface (bridge/device.mjs) put on the wire, so the same vocabulary is used browser<->coordinator and
 // coordinator<->device and a coordinator in the middle just forwards. Either end of a socket can be requester and/or responder.
@@ -58,7 +58,7 @@ export function route(method, pathname, q) {
     if (ops[pathname]) return call(ops[pathname], {}, true);
   }
   if (get && pathname === '/api/secrets') return call('secrets', { sessionId: G('sessionId') });
-  if (get && pathname === '/api/commands') return call('commands', { cwd: G('cwd') });
+  if (get && pathname === '/api/commands') return call('commands', { cwd: G('cwd'), harness: G('harness') });
   return null;
 }
 

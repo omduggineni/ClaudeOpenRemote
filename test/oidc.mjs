@@ -48,7 +48,7 @@ const devProcs = {};
 // A device logs in as whoever the fake tsidp says at that moment (`who`), so start one at a time.
 async function startDevice(tag, who, home, extra = {}) {
   idp.who = who; const runs = path.join(WORK, 'runs-' + tag), crhome = path.join(WORK, 'cr-' + tag); fs.mkdirSync(runs, { recursive: true }); fs.mkdirSync(crhome, { recursive: true });
-  devProcs[tag] = spawnNode('device-main.mjs', { HOME: home, CR_HOME: crhome, RUNS_DIR: runs, CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), CR_COORDINATOR: `${WSU}/device`, CR_INSECURE_WS: '1', CR_DEVICE_NAME: 'Name of ' + tag,
+  devProcs[tag] = spawnNode('device-main.mjs', { HOME: home, CR_HOME: crhome, RUNS_DIR: runs, CR_HARNESSES: process.env.CR_HARNESSES ?? 'claude', CLAUDE_BIN: path.join(TEST_DIR, 'fake-claude.mjs'), CR_COORDINATOR: `${WSU}/device`, CR_INSECURE_WS: '1', CR_DEVICE_NAME: 'Name of ' + tag,
     CR_DEVICE_TOKEN: '', FAKE_PID_FILE: path.join(WORK, `btw-${tag}.pid`), FAKE_TRIGGER: path.join(WORK, 'trigger-' + tag), ...extra }, 'dev-' + tag);
   return devProcs[tag];
 }

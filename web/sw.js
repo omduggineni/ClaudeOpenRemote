@@ -1,6 +1,6 @@
 // App-shell cache only. API traffic (/api/*) and sign-in (/auth/*: the callback page carries the new session) are never cached or intercepted.
-const CACHE = 'claude-remote-v21';
-const SHELL = ['/', '/app.js', '/ext/index.mjs', '/ext/secrets.mjs', '/ext/push.mjs', '/rpc.mjs', '/style.css', '/manifest.webmanifest', '/icon-192.png'];
+const CACHE = 'pinwheel-v22';
+const SHELL = ['/', '/app.js', '/ext/index.mjs', '/ext/secrets.mjs', '/ext/push.mjs', '/rpc.mjs', '/style.css', '/manifest.webmanifest', '/icon-192.png', '/favicon-32.png', '/pinwheel.svg'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => clients.claim())); });
 self.addEventListener('fetch', (e) => {
@@ -13,7 +13,7 @@ self.addEventListener('fetch', (e) => {
 // receive silent pushes. The computer already skips the chat the user has on screen.
 self.addEventListener('push', (e) => {
   let d = {}; try { d = e.data ? e.data.json() : {}; } catch { d = { body: e.data?.text() }; }
-  e.waitUntil(self.registration.showNotification(String(d.title || 'Claude Remote'), { body: String(d.body || ''), tag: d.tag || undefined, renotify: !!d.tag, icon: '/icon-192.png', badge: '/icon-192.png', data: { chat: d.chat || null } }));
+  e.waitUntil(self.registration.showNotification(String(d.title || 'Pinwheel'), { body: String(d.body || ''), tag: d.tag || undefined, renotify: !!d.tag, icon: '/icon-192.png', badge: '/icon-192.png', data: { chat: d.chat || null } }));
 });
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();

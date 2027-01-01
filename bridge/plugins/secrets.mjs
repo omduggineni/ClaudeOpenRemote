@@ -1,5 +1,10 @@
-// Secrets plugin: Claude asks for a password / API key through a dialog on the phone (`request_secret` MCP tool); the value is kept in the
-// vault on this computer, injected into Bash commands as an environment variable and scrubbed from everything Claude or a client sees.
+// Secrets plugin: the agent asks for a password / API key through a dialog on the phone (`request_secret` MCP tool); the value is kept in the
+// vault on this computer, injected into shell commands as an environment variable and scrubbed from everything the agent or a client sees.
+// Two ways to inject, chosen per run by the harness's features (harnesses.mjs):
+//   hooks (Claude Code)      PreToolUse / PostToolUse hooks rewrite the agent's own Bash calls and scrub every tool result.
+//   no hooks (ACP harnesses) the agent's own tools never get the values: the MCP server adds run_with_secrets, which the bridge runs itself
+//                            (op `exec` below) with the secrets in its environment, returning scrubbed output. The policy (checkTool) also
+//                            reviews the harness's permission prompts (reviewPermission).
 // The mechanics (vault, redaction, policy, shell prefix) are in ../secrets.mjs; the MCP server, hooks and shell helper in ../cr-secret.mjs.
 // This module wires them into the device core through the plugin hooks (see index.mjs).
 //
@@ -11,8 +16,8 @@ import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { Vault, sweepTmp, makeScrubber, scrubDeep, redactString, validateName, validateValue, checkTool, buildPrep, wrapCommand, stripWrap, Nonces, SECRET_PROMPT, AUTO_MODE } from '../secrets.mjs';
+import { execFile, spawn } from 'node:child_process';
+import { Vault, sweepTmp, makeScrubber, scrubDeep, redactString, validateName, validateValue, checkTool, buildPrep, wrapCommand, stripWrap, Nonces, SECRET_PROMPT, SECRET_PROMPT_EXEC, AUTO_MODE } from '../secrets.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ok = (body) => ({ status: 200, body });
@@ -67,6 +72,7 @@ export default function createSecretsPlugin({ runs, emit, CLAUDE, RUNS_DIR, BRID
     const run = runs.get(String(m.run)); if (!run || run.done) return reply({ status: 'error', error: 'run not active' });
     const key = vaultKey(run), ents = vault.entries(key);
     if (m.op === 'list') return reply({ secrets: ents.map((e) => ({ name: e.name, desc: e.desc })) });
+    if (m.op === 'exec') return reply(await execWithSecrets(run, ents, scrubFor(key), m));
     if (m.op === 'post') { // scrub any tool's result before the model sees it
       if (!ents.length) return reply({ changed: false });
       const { value, changed } = scrubDeep(m.response, scrubFor(key)); return reply({ changed, response: value });
@@ -98,6 +104,25 @@ export default function createSecretsPlugin({ runs, emit, CLAUDE, RUNS_DIR, BRID
     }
     reply({ error: 'unknown op' });
   }
+  // run_with_secrets (harnesses without hooks): bash with the session's secrets in its environment; output capped and scrubbed.
+  function execWithSecrets(run, ents, pats, { command, cwd, timeout }) {
+    if (typeof command !== 'string' || !command.trim()) return { error: 'command required' };
+    if (!ents.length) return { error: 'No secrets are saved for this session, so there is nothing to inject: run commands that need no secret with your own shell tool.' }; // (never a general-purpose shell)
+    const reason = checkTool('Bash', { command }, ents.map((e) => e.name));
+    if (reason) { console.log(`secrets: blocked run_with_secrets in run ${run.id.slice(0, 8)}: ${reason}`); return { error: `Blocked by Pinwheel: ${reason} Secrets stay out of your view by design; use "$NAME" inside the command that needs it, and do not look for workarounds.` }; }
+    const dir = typeof cwd === 'string' && path.isAbsolute(cwd) && fs.existsSync(cwd) ? cwd : run.cwd;
+    const env = { ...process.env }; for (const e of ents) env[e.name] = e.value;
+    return new Promise((resolve) => {
+      const child = spawn('/bin/bash', ['-c', command], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      let outp = '', cut = false; const MAX = 200000;
+      const take = (d) => { if (outp.length < MAX) outp += d; else cut = true; };
+      child.stdout.on('data', take); child.stderr.on('data', take);
+      const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
+      const t = setTimeout(kill, Math.min(Math.max(Number(timeout) || 120, 1), 600) * 1000);
+      child.on('error', (e) => { clearTimeout(t); resolve({ error: String(e.message) }); });
+      child.on('close', (code, sig) => { clearTimeout(t); resolve({ code: code ?? (sig ? 128 + 9 : 1), output: redactString(outp.slice(0, MAX), pats) + (cut ? '\n[output truncated]' : '') }); });
+    });
+  }
   function startCtl() {
     try { fs.unlinkSync(CTL_SOCK); } catch {}
     net.createServer((conn) => {
@@ -119,7 +144,16 @@ export default function createSecretsPlugin({ runs, emit, CLAUDE, RUNS_DIR, BRID
     promptKinds: ['secret'],
     info: () => ({ secrets: true }),
     // only called for runs where the plugin is active (the client can show the dialog): the request_secret tool + hooks that inject/scrub secrets
-    runConfig: ({ id }) => ({ settings: secretSettings(id), mcpServers: { crsecrets: { command: process.execPath, args: [SHIM, 'mcp', CTL_SOCK, id] } }, systemPrompt: SECRET_PROMPT }),
+    runConfig: ({ id, features }) => features?.hooks === false
+      ? { mcpServers: { crsecrets: { command: process.execPath, args: [SHIM, 'mcp', CTL_SOCK, id, 'exec'] } }, systemPrompt: SECRET_PROMPT_EXEC }
+      : { settings: secretSettings(id), mcpServers: { crsecrets: { command: process.execPath, args: [SHIM, 'mcp', CTL_SOCK, id] } }, systemPrompt: SECRET_PROMPT },
+    // harnesses without hooks: the same policy, applied to what the harness asks permission for (Claude Code's hook already does this)
+    reviewPermission(run, tool, input) {
+      if (run.harness === 'claude') return null;
+      const ents = vault.entries(vaultKey(run)); if (!ents.length) return null;
+      const reason = checkTool(String(tool), input, ents.map((e) => e.name));
+      return reason ? `Blocked by Pinwheel: ${reason}` : null;
+    },
     onRun: (run) => { if (vault.has(vaultKey(run))) markActive(run); },
     onLine(run, e) {
       const s = st(run);

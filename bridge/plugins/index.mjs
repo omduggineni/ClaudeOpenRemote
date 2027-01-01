@@ -5,9 +5,14 @@
 // either a name (this folder's `<name>.mjs`) or an absolute path to a module elsewhere. Loaded once per process, at import time.
 //
 // ctx (what the core gives a plugin):
-//   runs        Map chatId -> run (read it; a run has id, sessionId, cwd, dir, caps (Set), pending (Map), done, write(obj))
+//   runs        Map chatId -> run (read it; a run has id, harness, sessionId, cwd, dir, caps (Set), pending (Map), done, write(obj))
+//   harness(id) the harness table entry (harnesses.mjs): name, kind, features { hooks, btw, ... }
+// Plugins are harness-agnostic by construction: every run's lines look like Claude Code stream-json (ACP harnesses are translated by
+// acp-shim.mjs), events and prompts are the same for all, and runConfig's MCP servers and system prompt reach every harness. Only
+// `settings` (Claude Code settings: hooks, permissions, autoMode) is limited to harnesses with features.hooks; check `features` in runConfig
+// to offer an alternative elsewhere (the secrets plugin does).
 //   emit(run, event)   send an event to the run's clients (buffered for replay; goes through every plugin's filterEvent first)
-//   CLAUDE, RUNS_DIR, BRIDGE_DIR   the CLI binary, the runs folder, the bridge folder
+//   CLAUDE, RUNS_DIR, BRIDGE_DIR   the Claude Code binary, the runs folder, the bridge folder
 //
 // plugin object (every member optional except `name`):
 //   name                      short id, e.g. 'secrets'. Also the id of its PWA extension (web/ext/): see clientUI.
@@ -17,11 +22,14 @@
 //   promptKinds: [kind]       event kinds that are prompts answered by the user (like 'permission'): a replay skips them once answered.
 //                             A plugin keeps such a prompt in run.pending with a `type` (typed entries are never treated as permissions).
 //   info() -> {}              fields added to the `info` op's reply (how a client finds out the feature is there)
-//   runConfig({ id, caps, sessionId }) -> { settings?, mcpServers?, systemPrompt? } | null
-//                             extra CLI configuration for a new run where the plugin is active (run.plugins = Set of active names). The core merges every plugin's into ONE --settings (objects merged,
-//                             arrays concatenated), ONE --mcp-config and the one --append-system-prompt (after the bridge's own prompt).
+//   runConfig({ id, caps, sessionId, harness, features }) -> { settings?, mcpServers?, systemPrompt? } | null
+//                             extra configuration for a new run where the plugin is active (run.plugins = Set of active names). The core merges every
+//                             plugin's into one settings object (objects merged, arrays concatenated; Claude Code only), one set of MCP servers
+//                             ({ name: { command, args, env } }, given to every harness) and one system prompt addition (after the bridge's own prompt).
 //   onRun(run)                a run was created or adopted after a restart
-//   onLine(run, line)         each parsed stream-json line of the CLI (after the core has tracked the session id)
+//   onLine(run, line)         each parsed stream-json line of the run (after the core has tracked the session id)
+//   reviewPermission(run, toolName, input) -> string | null   veto a permission prompt before the user sees it (the string = why; the agent
+//                             is told no). Only asked for runs where the plugin is active.
 //   filterEvent(run, event)   may change an event in place before it is buffered or sent (e.g. redaction)
 //   onEvent(run, event)       observe an event after every filterEvent ran and it was sent (e.g. push notifications). Also called while
 //                             an adopted run is rebuilt after a restart (run.replaying is true then). Must not throw or block.

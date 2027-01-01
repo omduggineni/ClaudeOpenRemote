@@ -1,4 +1,6 @@
-// Device core of the Claude Remote bridge: everything that has to live next to the `claude` CLI on one computer.
+// Device core of the Pinwheel bridge: everything that has to live next to the agent CLIs (harnesses, see harnesses.mjs) on one computer.
+// Runs of every harness look like Claude Code runs here (other harnesses are translated by acp-shim.mjs); history of Claude Code is read
+// from its transcripts below, that of ACP harnesses through acp-store.mjs.
 //   - chat runs (detached runner processes + their in-memory view), permission / question prompts
 //   - transcript reading, session list, slash commands, /btw
 //   - attachment resolution and file serving (HMAC-signed links)
@@ -18,6 +20,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pluginFactories, mergeSettings } from './plugins/index.mjs';
+import { harness as harnessById, enabled as enabledHarnesses, describe as describeHarnesses, refreshModels, parseSid } from './harnesses.mjs';
+import * as acpStore from './acp-store.mjs';
 
 const CLAUDE = process.env.CLAUDE_BIN || '/opt/homebrew/bin/claude';
 const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
@@ -242,11 +246,11 @@ function sessionVersion(file, id) {
   for (const p of plugins) v += p.versionTag?.(id) || ''; // (e.g. masked text depends on the session's secrets)
   return v;
 }
+const acpVersion = (x) => { let v = `acp.${x.updatedAt}`; for (const p of plugins) v += p.versionTag?.(x.id) || ''; return v; };
 function statusSnapshot() {
   const live = new Map(); for (const r of runs.values()) if (!r.done && r.sessionId) live.set(r.sessionId, r);
   const rows = [];
-  if (!fs.existsSync(PROJECTS)) return rows;
-  for (const d of fs.readdirSync(PROJECTS)) {
+  for (const d of fs.existsSync(PROJECTS) ? fs.readdirSync(PROJECTS) : []) {
     const dir = path.join(PROJECTS, d);
     let files; try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
     for (const f of files) {
@@ -255,6 +259,10 @@ function statusSnapshot() {
       const r = live.get(id);
       rows.push({ id, version: sessionVersion(full, id), updatedAt: r ? Math.max(lastMessageAt(full, st), r.activityAt || 0) : lastMessageAt(full, st), running: !!r, waiting: !!r && r.pending.size > 0 });
     }
+  }
+  for (const x of acpStore.cachedRows()) { // other harnesses: from the cached session list (refreshed in the background)
+    const r = live.get(x.id);
+    rows.push({ id: x.id, version: acpVersion(x), updatedAt: r ? Math.max(x.updatedAt, r.activityAt || 0) : x.updatedAt, running: !!r, waiting: !!r && r.pending.size > 0 });
   }
   return rows.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 5000);
 }
@@ -275,7 +283,7 @@ function watch(sink) {
   return { close() { watchers.delete(sink); if (!watchers.size) { clearInterval(watchTimer); watchTimer = null; } } };
 }
 function findTranscript(id) {
-  if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
+  if (parseSid(id)?.h !== 'claude') return null;
   for (const d of fs.readdirSync(PROJECTS)) { const f = path.join(PROJECTS, d, id + '.jsonl'); if (fs.existsSync(f)) return f; }
   return null;
 }
@@ -312,7 +320,8 @@ function subscribe(run, sink, after = 0) {
 }
 
 
-const commandsCache = new Map(); // cwd -> slash_commands from the CLI's init event
+const commandsCache = new Map(); // harness + cwd -> slash_commands from the CLI's init event
+const cmdKey = (h, cwd) => (h && h !== 'claude' ? h + '\0' : '') + (cwd || '');
 const CLIENT_COMMANDS = ['btw', 'compact', 'clear', 'context', 'model', 'effort', 'init', 'rename', 'usage', 'mcp', 'doctor'];
 
 // Attached images arrive as [{ mediaType, data(base64) }]; validated here and sent to the CLI as image content blocks.
@@ -326,13 +335,14 @@ function userContent(prompt, images) {
 }
 
 // Extra system-prompt context, only added to runs started through this bridge.
-const BRIDGE_PROMPT = `You are being used through "Claude Remote", a phone/web chat client for this Mac. The user is away from the machine and cannot open local files.
+const BRIDGE_PROMPT = `You are being used through "Pinwheel", a phone/web chat client for this Mac. The user is away from the machine and cannot open local files.
 To show or hand over a file (video, image, audio, PDF, archive, document, log, any other file) put an attachment marker on its own line in your reply:
 [[attachment:/absolute/path/to/file|Optional caption]]
 Rules: the path must be absolute (or start with ~/) and the file must already exist when you write the marker; the caption is optional (omit the "|"). The client renders it as a card: images are previewed, videos/audio/PDFs can be played or viewed in-app, and every attachment can be downloaded. Do not paste file contents or a bare path when the user wants the file itself. Do not put markers inside code blocks. Use one marker per file. If you generate a file for the user (screenshot, recording, export, render), attach it.`;
 
 const RUNS_DIR = process.env.RUNS_DIR || path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'runs');
 const RUNNER = path.join(path.dirname(new URL(import.meta.url).pathname), 'runner.mjs');
+const ACP_SHIM = path.join(path.dirname(new URL(import.meta.url).pathname), 'acp-shim.mjs');
 
 // ---- plugins (see plugins/index.mjs). Created in createDevice(); `promptKinds` = event kinds a replay skips once answered.
 const BRIDGE_DIR = path.dirname(new URL(import.meta.url).pathname);
@@ -348,8 +358,8 @@ function activePlugins(caps, extensions) {
   const c = Array.isArray(caps) ? caps : [], x = Array.isArray(extensions) ? extensions : [];
   return new Set(plugins.filter((p) => p.clientUI === false || x.includes(p.name) || (p.legacyCaps || []).some((k) => c.includes(k))).map((p) => p.name));
 }
-function makeRun({ id, cwd, caps, extensions, startedAt, sock, dir, sessionId }) {
-  const run = { id, sessionId: sessionId || null, cwd, dir, sock, caps: new Set(caps || []), plugins: activePlugins(caps, extensions), events: [], seq: 0, subs: new Set(), pending: new Map(),
+function makeRun({ id, cwd, caps, extensions, startedAt, sock, dir, sessionId, harness }) {
+  const run = { id, harness: harness || 'claude', sessionId: sessionId || null, cwd, dir, sock, caps: new Set(caps || []), plugins: activePlugins(caps, extensions), events: [], seq: 0, subs: new Set(), pending: new Map(),
     done: false, startedAt, replaying: true, err: '', conn: null, queue: [] };
   run.write = (o) => { const l = JSON.stringify(o) + '\n'; if (run.conn && !run.conn.destroyed) run.conn.write(l); else run.queue.push(l); };
   runs.set(id, run);
@@ -365,7 +375,7 @@ function handleEntry(run, o) {
   else if (o.d === 'err') run.err += o.t;
   else if (o.d === 'in') { // only matters when replaying: a control_response means that request is no longer pending
     if (run.replaying) { try { const m = JSON.parse(o.l); if (m.type === 'control_response') run.pending.delete(m.response?.request_id); } catch {} }
-  } else if (o.d === 'exit') finishRun(run, o.code);
+  } else if (o.d === 'exit') { finishRun(run, o.code); if (run.harness !== 'claude') acpStore.invalidate(run.harness); } // (its session list changed)
 }
 function finishRun(run, code) {
   if (run.done) return;
@@ -396,37 +406,56 @@ function connectRun(run, tries = 0) {
   });
 }
 
-function startRun({ prompt, images, cwd, sessionId, model, permissionMode, effort, caps, extensions, id: wantId }) {
+function startRun({ prompt, images, cwd, sessionId, model, permissionMode, effort, caps, extensions, id: wantId, harness: wantHarness }) {
   const cwdDir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-  const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-    '--permission-prompt-tool', 'stdio', '--permission-mode', MODES.includes(permissionMode) ? permissionMode : 'acceptEdits'];
-  if (model && /^[\w.\-\[\]]+$/.test(model)) args.push('--model', model);
-  if (EFFORTS.includes(effort)) args.push('--effort', effort);
-  if (sessionId && /^[0-9a-f-]{36}$/i.test(sessionId)) args.push('--resume', sessionId);
+  // which harness: a resumed session's own, else the one asked for, else Claude Code
+  const resume = sessionId ? parseSid(sessionId) : null;
+  const h = harnessById(resume?.h || wantHarness || 'claude');
+  if (!h || (resume && !h) || (wantHarness && resume && wantHarness !== resume.h)) return { error: `harness ${resume?.h || wantHarness} is not available on this computer` };
+  const mode = MODES.includes(permissionMode) ? permissionMode : 'acceptEdits';
   const capList = Array.isArray(caps) ? caps : [];
   const extList = (Array.isArray(extensions) ? extensions : []).filter((x) => typeof x === 'string').slice(0, 50), active = activePlugins(capList, extList);
   const id = /^[0-9a-f-]{36}$/i.test(wantId || '') ? wantId.toLowerCase() : crypto.randomUUID();
-  // active plugins may add CLI configuration (e.g. secrets: an MCP tool + hooks): merged into one of each flag
+  // active plugins may add configuration: MCP servers and system prompt text (every harness), Claude Code settings such as hooks (harnesses
+  // with `features.hooks`). Merged into one of each.
   let settings = null, mcp = null, sysPrompt = BRIDGE_PROMPT;
   for (const p of plugins) {
     if (!active.has(p.name)) continue;
-    const c = p.runConfig?.({ id, caps: capList, sessionId: sessionId || null }); if (!c) continue;
-    if (c.settings) settings = settings ? mergeSettings(settings, c.settings) : c.settings;
+    const c = p.runConfig?.({ id, caps: capList, sessionId: sessionId || null, harness: h.id, features: h.features }); if (!c) continue;
+    if (c.settings && h.features.hooks) settings = settings ? mergeSettings(settings, c.settings) : c.settings;
     if (c.mcpServers) mcp = { ...mcp, ...c.mcpServers };
     if (c.systemPrompt) sysPrompt += c.systemPrompt;
   }
-  if (settings) args.push('--settings', JSON.stringify(settings));
-  if (mcp) args.push('--mcp-config', JSON.stringify({ mcpServers: mcp }));
-  args.push('--append-system-prompt', sysPrompt);
-
   const dir = path.join(RUNS_DIR, id), sock = path.join(RUNS_DIR, id.slice(0, 8) + '.sock'); // short: unix socket paths max ~100 chars
-  const startedAt = Date.now();
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ id, cmd: CLAUDE, args, cwd: cwdDir, sock, caps: capList, extensions: extList, startedAt, sessionId: sessionId || null }));
+  let cmd, args;
+  if (h.kind === 'claude') {
+    cmd = h.bin;
+    args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--permission-prompt-tool', 'stdio', '--permission-mode', mode];
+    if (model && /^[\w.\-\[\]]+$/.test(model)) args.push('--model', model);
+    if (EFFORTS.includes(effort)) args.push('--effort', effort);
+    if (resume) args.push('--resume', resume.raw);
+    if (settings) args.push('--settings', JSON.stringify(settings));
+    if (mcp) args.push('--mcp-config', JSON.stringify({ mcpServers: mcp }));
+    args.push('--append-system-prompt', sysPrompt);
+  } else { // ACP harness: the shim drives it (see acp-shim.mjs); everything it needs goes in one config file
+    const promptFile = h.promptViaFile ? path.join(dir, 'system-prompt.md') : null;
+    if (promptFile) fs.writeFileSync(promptFile, sysPrompt);
+    const cfgFile = path.join(dir, 'acp.json');
+    fs.writeFileSync(cfgFile, JSON.stringify({ name: h.name, cmd: h.bin, args: h.args, cwd: cwdDir, prefix: h.id, resume: resume?.raw || null,
+      env: h.env({ permissionMode: mode, promptFile, mcpNames: Object.keys(mcp || {}) }), meta: h.newMeta({ systemPrompt: sysPrompt }), ...h.mode(mode),
+      model: model && /^[\w.\-\/#:\[\]]+$/.test(model) ? model : null, autoAllow: mode === 'bypassPermissions',
+      mcpServers: Object.entries(mcp || {}).map(([name, c]) => ({ name, command: c.command, args: c.args || [], env: Object.entries(c.env || {}).map(([n, v]) => ({ name: n, value: String(v) })) })) }));
+    cmd = process.execPath; args = [ACP_SHIM, cfgFile];
+  }
+
+  const startedAt = Date.now();
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ id, cmd, args, cwd: cwdDir, sock, caps: capList, extensions: extList, startedAt, sessionId: sessionId || null, ...(h.id !== 'claude' ? { harness: h.id } : {}) }));
   const out = fs.openSync(path.join(dir, 'runner.log'), 'a');
   spawn(process.execPath, [RUNNER, dir], { detached: true, stdio: ['ignore', out, out] }).unref();
 
-  const run = makeRun({ id, cwd: cwdDir, caps: capList, extensions: extList, startedAt, sock, dir, sessionId });
+  const run = makeRun({ id, cwd: cwdDir, caps: capList, extensions: extList, startedAt, sock, dir, sessionId, harness: h.id });
   run.fresh = true;
   run.write({ w: JSON.stringify({ type: 'user', message: { role: 'user', content: userContent(prompt, images) } }) });
   connectRun(run);
@@ -459,7 +488,7 @@ function handleLine(run, line) {
   if (!run.replaying && ((e.type === 'stream_event' && e.event?.type === 'content_block_delta' && e.event.delta?.type === 'thinking_delta')
     || (e.type === 'assistant' && (e.message?.content || []).some((b) => b.type === 'tool_use' || b.type === 'thinking')))) run.activityAt = Date.now();
   if (parent && e.type === 'stream_event') return;
-  if (e.type === 'system' && e.subtype === 'init' && Array.isArray(e.slash_commands)) commandsCache.set(run.cwd, e.slash_commands);
+  if (e.type === 'system' && e.subtype === 'init' && Array.isArray(e.slash_commands)) commandsCache.set(cmdKey(run.harness, run.cwd), e.slash_commands);
   else if (e.type === 'system' && e.subtype === 'status' && e.status === 'compacting') emit(run, { kind: 'status', text: 'Compacting conversation…' });
   else if (e.type === 'system' && e.subtype === 'compact_boundary') { const c = e.compact_metadata || {}; emit(run, { kind: 'compact', pre: c.pre_tokens, post: c.post_tokens }); }
   else if (e.type === 'control_request' && e.request?.subtype === 'can_use_tool' && e.request.tool_name === 'AskUserQuestion') {
@@ -472,6 +501,8 @@ function handleLine(run, line) {
     }
   } else if (e.type === 'control_request' && e.request?.subtype === 'can_use_tool') {
     const r = e.request;
+    let veto = null; for (const p of plugins) if (!veto && run.plugins.has(p.name) && p.reviewPermission) veto = p.reviewPermission(run, r.tool_name, r.input); // (e.g. secrets policy)
+    if (veto) { toChild(run, { type: 'control_response', response: { subtype: 'success', request_id: e.request_id, response: { behavior: 'deny', message: veto } } }); return; }
     const shown = shownInput(r.tool_name, r.input);
     const ev = { kind: 'permission', requestId: e.request_id, tool: r.tool_name, input: summarizeInput(r.input, r.tool_name),
       detail: JSON.stringify(shown, null, 2).slice(0, 3000), description: r.description || null, canRemember: !!r.permission_suggestions?.length };
@@ -583,21 +614,41 @@ function serveFile({ method, p, exp, sig, download, range }) {
 
 // ---- the device interface
 const ok = (body) => ({ status: 200, body });
+// A chat page of an ACP harness's session (same shape as a Claude Code one; tool inputs summarised the same way).
+async function acpPage(ps, p) {
+  const h = harnessById(ps.h); if (!h) return err(404, 'not found');
+  if (!acpStore.rowOf(p.id)) await acpStore.rows().catch(() => {});
+  const row = acpStore.rowOf(p.id); if (!row) return err(404, 'not found');
+  let all; try { all = await acpStore.items(h, ps.raw, row); } catch (e) { return err(502, `${h.name}: ${e.message}`); }
+  const items = all.map((x) => (x.role === 'tool_use' ? { ...x, input: summarizeInput(x.input, x.name) } : x));
+  const version = p.withVersion ? acpVersion(row) : undefined;
+  const shown = (body) => plugins.reduce((b, x) => (x.filterPage ? x.filterPage(p.id, b) : b), body);
+  if (p.limit == null) return ok(shown({ messages: items, cwd: row.cwd, title: row.title }));
+  const total = items.length, limit = Math.min(Math.max(Number(p.limit) || 60, 1), 500);
+  const end = Math.min(Math.max(Number(p.before ?? total) || 0, 0), total), start = Math.max(0, end - limit);
+  return ok(shown({ cwd: row.cwd, title: row.title, total, start, items: items.slice(start, end), ...(version ? { version } : {}) }));
+}
 const err = (status, error, extra) => ({ status, body: { error, ...extra } });
 
 async function call(op, p = {}, { signal } = {}) {
   switch (op) {
-    case 'info': return ok(Object.assign({ name: os.hostname().replace(/\.local$/, ''), folders: folders(), version: 3, attachments: true }, ...plugins.map((x) => x.info?.() || {})));
+    case 'info': { // `harnesses` only when there is a choice (or it is not Claude Code), so a Claude-only device answers exactly as before
+      const hs = enabledHarnesses(), multi = hs.length !== 1 || hs[0].id !== 'claude';
+      return ok(Object.assign({ name: os.hostname().replace(/\.local$/, ''), folders: folders(), version: 3, attachments: true }, multi ? { harnesses: describeHarnesses() } : {}, ...plugins.map((x) => x.info?.() || {})));
+    }
     case 'sessions': {
       // mark sessions that currently have a live run (and whether it is blocked on an approval/question)
       const live = new Map(); for (const r of runs.values()) if (!r.done && r.sessionId) live.set(r.sessionId, r);
-      return ok(listSessions().map((x) => { const r = live.get(x.id); return r ? { ...x, updatedAt: Math.max(x.updatedAt, r.activityAt || 0), running: true, waiting: r.pending.size > 0 } : x; })
+      const acp = enabledHarnesses().some((h) => h.kind === 'acp') ? (await acpStore.rows().catch(() => [])).map(({ raw, ...x }) => x) : [];
+      return ok([...listSessions(), ...acp].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, acp.length ? 150 : 100).map((x) => { const r = live.get(x.id); return r ? { ...x, updatedAt: Math.max(x.updatedAt, r.activityAt || 0), running: true, waiting: r.pending.size > 0 } : x; })
         .sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || b.updatedAt - a.updatedAt));
     }
     case 'status': return ok({ at: Date.now(), sessions: statusSnapshot() }); // every session: { id, version, updatedAt, running, waiting }
     case 'sessionMeta': { // params: { ids } -> { id, title, cwd } (title null: no user prompt yet) for the sessions a cache has not seen
       const out = [];
       for (const id of (Array.isArray(p.ids) ? p.ids : []).slice(0, 200)) {
+        const ps = parseSid(id);
+        if (ps && ps.h !== 'claude') { if (!acpStore.rowOf(id)) await acpStore.rows(); const r = acpStore.rowOf(id); if (r) out.push({ id, title: r.title, cwd: r.cwd }); continue; }
         const f = typeof id === 'string' && findTranscript(id); if (!f) continue;
         let h = null; try { h = sessionMetaOf(f, fs.statSync(f)); } catch {}
         out.push({ id, title: h?.title ?? null, cwd: h?.cwd ?? null });
@@ -605,6 +656,8 @@ async function call(op, p = {}, { signal } = {}) {
       return ok(out);
     }
     case 'session': { // params: { id, limit: string|null, before: string|null, withVersion?: true (adds `version`: the cache key of what is returned) }
+      const ps = parseSid(p.id);
+      if (ps && ps.h !== 'claude') return acpPage(ps, p);
       const f = findTranscript(p.id); if (!f) return err(404, 'not found');
       const version = p.withVersion ? sessionVersion(f, p.id) : undefined; // taken BEFORE reading: the content is at least this new
       const shown = (body) => plugins.reduce((b, x) => (x.filterPage ? x.filterPage(p.id, b) : b), body); // (e.g. session secrets masked)
@@ -624,10 +677,12 @@ async function call(op, p = {}, { signal } = {}) {
     case 'answer': return ok({ ok: answerQuestion(p) });
     case 'btw':
       if (!p.question || typeof p.question !== 'string') return err(400, 'question required');
+      if (p.sessionId && parseSid(p.sessionId)?.h !== 'claude' && parseSid(p.sessionId)) return ok({ answer: '/btw is only available in Claude Code sessions.', isError: true });
       return runBtw(p, signal);
     case 'commands': {
-      const cwd = p.cwd || '';
-      const names = new Set([...CLIENT_COMMANDS, ...(commandsCache.get(cwd) || [...commandsCache.values()][0] || [])]);
+      const cwd = p.cwd || '', h = (p.sessionId && parseSid(p.sessionId)?.h) || (harnessById(p.harness) ? p.harness : 'claude');
+      const mine = [...commandsCache.entries()].filter(([k]) => h === 'claude' ? !k.includes('\0') : k.startsWith(h + '\0')).map(([, v]) => v);
+      const names = new Set([...(h === 'claude' ? CLIENT_COMMANDS : ['compact', 'clear', 'model']), ...(commandsCache.get(cmdKey(h, cwd)) || mine[0] || [])]);
       return ok([...names].filter((n) => !n.startsWith('__')).sort());
     }
     case 'cancel': runs.get(p.requestId)?.write({ kill: 'SIGINT' }); return ok({ ok: true });
@@ -649,7 +704,8 @@ async function stream(op, p = {}, sink) {
     // Never run two claude processes on one session in parallel: tell the client to attach instead.
     const live = typeof body.sessionId === 'string' && [...runs.values()].find((r) => !r.done && r.sessionId === body.sessionId);
     if (live) return err(409, 'session is still running', { chatId: live.id, seq: live.seq });
-    return subscribe(startRun(body), sink, 0);
+    const run = startRun(body); if (run.error) return err(400, run.error);
+    return subscribe(run, sink, 0);
   }
   if (op === 'watch') return watch(sink);
   if (op === 'events') { // params: { id, after }
@@ -661,6 +717,7 @@ async function stream(op, p = {}, sink) {
 
 function start() {
   eachPlugin('start');
+  if (enabledHarnesses().length > 1 || enabledHarnesses()[0]?.id !== 'claude') { refreshModels(); setInterval(refreshModels, 30 * 60 * 1000).unref(); acpStore.rows({ wait: false }); }
   adoptRuns();
 }
 
@@ -669,7 +726,7 @@ export function createDevice({ fileKey } = {}) {
   FILE_KEY = fileKey;
   if (!plugins.length) { // (one device per process: plugins are created once)
     const CORE_OPS = ['info', 'sessions', 'status', 'sessionMeta', 'session', 'runs', 'attachments', 'permission', 'answer', 'btw', 'commands', 'cancel'];
-    plugins = pluginFactories.map((f) => f({ runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR }));
+    plugins = pluginFactories.map((f) => f({ runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR, harness: harnessById }));
     for (const x of plugins) {
       for (const k of x.promptKinds || []) promptKinds.add(k);
       for (const [name, fn] of Object.entries(x.ops || {})) {

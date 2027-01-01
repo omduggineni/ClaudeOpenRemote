@@ -1,5 +1,6 @@
 // Tiny client for the bridge's secret service (unix socket). One file, several roles:
-//   mcp  <ctl> <runId>        stdio MCP server exposing request_secret / list_secrets to the agent
+//   mcp  <ctl> <runId> [exec] stdio MCP server exposing request_secret / list_secrets to the agent; with `exec` (harnesses without
+//                             Claude Code hooks) also run_with_secrets: the bridge runs the command with the secrets and scrubs its output
 //   hook-pre|hook-post <ctl> <runId>   Claude Code PreToolUse / PostToolUse hooks (stdin = hook JSON)
 //   prep <ctl> <nonce>        run inside a Bash command: prints shell code that injects the secrets (single-use nonce)
 //   filter                    stream redactor; patterns as JSON on fd 3, text on stdin
@@ -9,7 +10,7 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 import path from 'node:path';
 
-const [mode, ctlPath, arg] = process.argv.slice(2);
+const [mode, ctlPath, arg, flag] = process.argv.slice(2);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // One request/response over the control socket (newline-delimited JSON). Retries while the bridge restarts.
@@ -48,8 +49,8 @@ async function hook(pre) {
       : { op: 'post', run: arg, toolName: j.tool_name, response: j.tool_response }, { timeoutMs: 30000, retryMs: active() ? 20000 : 0 }); // only wait out a bridge restart when secrets are in play
   } catch { // bridge unreachable (restarting?): stay out of the way unless this session holds secrets
     if (!active() || (pre && j.tool_name !== 'Bash')) return null;
-    return pre ? hookOut('PreToolUse', { permissionDecision: 'deny', permissionDecisionReason: 'The secret service (Claude Remote bridge) is unreachable right now. Wait a few seconds and retry.' })
-      : hookOut('PostToolUse', { updatedToolOutput: '[output withheld: the secret filter (Claude Remote bridge) was unreachable]' });
+    return pre ? hookOut('PreToolUse', { permissionDecision: 'deny', permissionDecisionReason: 'The secret service (Pinwheel bridge) is unreachable right now. Wait a few seconds and retry.' })
+      : hookOut('PostToolUse', { updatedToolOutput: '[output withheld: the secret filter (Pinwheel bridge) was unreachable]' });
   }
   if (pre) {
     if (r.deny) return hookOut('PreToolUse', { permissionDecision: 'deny', permissionDecisionReason: r.deny });
@@ -91,6 +92,14 @@ if (mode === 'filter') {
         replace: { type: 'boolean', description: 'Ask again even if NAME already exists (e.g. the old value was rejected)' } } } },
     { name: 'list_secrets', description: 'List the names (never the values) of secrets already saved for this session.', inputSchema: { type: 'object', properties: {} } },
   ];
+  if (flag === 'exec') {
+    TOOLS[0].description = TOOLS[0].description.replace('exposed to Bash commands as the environment variable NAME', 'available as the environment variable NAME inside commands run with run_with_secrets');
+    TOOLS.push({ name: 'run_with_secrets', description: 'Run a shell command (bash) with this session\'s saved secrets set as environment variables. Reference a secret only as "$NAME" inside the command. Returns the exit code and the output, with every secret value scrubbed. Your own shell tool does NOT have the secrets: use this tool for any command that needs one.',
+      inputSchema: { type: 'object', required: ['command'], properties: {
+        command: { type: 'string', description: 'The bash command, e.g. curl -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user' },
+        cwd: { type: 'string', description: 'Working directory (absolute). Default: the session\'s directory.' },
+        timeout: { type: 'number', description: 'Seconds before the command is killed (default 120, max 600)' } } } });
+  }
   const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n');
   const text = (t, isError = false) => ({ content: [{ type: 'text', text: t }], isError });
   async function call(name, a = {}) {
@@ -98,13 +107,19 @@ if (mode === 'filter') {
       const r = await ctl({ op: 'list', run: arg }, { timeoutMs: 15000 });
       return text(r.secrets?.length ? r.secrets.map((s) => `${s.name}${s.desc ? ' — ' + s.desc : ''}`).join('\n') : 'No secrets saved for this session yet.');
     }
+    if (name === 'run_with_secrets' && flag === 'exec') {
+      const r = await ctl({ op: 'exec', run: arg, command: String(a.command || ''), cwd: typeof a.cwd === 'string' ? a.cwd : null, timeout: Number(a.timeout) || 120 }, { timeoutMs: 620000 });
+      if (r.error) return text(r.error, true);
+      return text(`exit code ${r.code}\n${r.output || '(no output)'}`, r.code !== 0);
+    }
     if (name !== 'request_secret') return text('unknown tool', true);
     const rid = crypto.randomUUID();
     for (let tries = 0; ; tries++) { // the user may take a while; a bridge restart drops the socket, so re-send the same request id
       try {
         const r = await ctlOnce({ op: 'request', run: arg, rid, name: a.name, description: String(a.description || ''), replace: !!a.replace }, 3 * 3600 * 1000);
+        if (r.status === 'saved' && flag === 'exec') return text(`Saved. $${a.name} is now available as an environment variable in commands you run with the run_with_secrets tool (not in your own shell tool). Use it only as "$${a.name}" inside the command that needs it; never print or log it (output is automatically scrubbed).`);
         if (r.status === 'saved') return text(`Saved. $${a.name} is now available as an environment variable in every Bash command of this session. Use it only as "$${a.name}" inside the command that needs it; never print or log it (output is automatically scrubbed).`);
-        if (r.status === 'exists') return text(`$${a.name} is already set for this session. Just use "$${a.name}" in Bash. Call request_secret with replace:true only if it was rejected.`);
+        if (r.status === 'exists') return text(`$${a.name} is already set for this session. Just use "$${a.name}" in ${flag === 'exec' ? 'run_with_secrets' : 'Bash'}. Call request_secret with replace:true only if it was rejected.`);
         if (r.status === 'declined') return text(`The user declined to provide ${a.name}. Do not ask again unless they ask you to; proceed without it or ask them how they would like to continue.`, true);
         return text(r.error || 'request failed', true);
       } catch (e) { if (tries > 600) return text('The bridge is unreachable; try again later.', true); await sleep(1000); }

@@ -1,4 +1,4 @@
-// Coordinator core of the Claude Remote bridge: the network side. Serves the PWA, checks the caller (Tailscale peer + credential) and
+// Coordinator core of the Pinwheel bridge: the network side. Serves the PWA, checks the caller (Tailscale peer + credential) and
 // maps requests onto device operations. It never touches the `claude` CLI, transcripts, runs or secrets itself: all of that goes
 // through the device interface (see device.mjs), which is either this process's own device core (standalone) or a device on another
 // computer that dialled in over a WebSocket (see devices.mjs, the registry of devices). With several devices connected, a request names

@@ -18,3 +18,4 @@ test/.tls/
 test/.work/
 device.conf
 bridge/data/
+node_modules
