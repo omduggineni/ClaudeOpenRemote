@@ -14,10 +14,12 @@
 //   session/version                  (sessionId)              -> string appended to a session's cache version              (collect)
 //   tool/input                       (input, tool)            -> input shown on the approval card                          (waterfall)
 //   info                             ()                       -> fields added to the `info` op's reply                     (collect)
-// Kernel registries: `ops` (device op name -> async (params, { signal }) -> { status, body }), `activation` (plugin name -> { clientUI, legacyCaps }).
+// Kernel registries: `ops` (device op name -> async (params, { signal }) -> { status, body }; the core's own ops are registered first, so a plugin
+// cannot take their names), `commands` (name -> { run?(params, { signal }) -> { status, body } }: listed by the `commands` op, run by the `command` op),
+// `activation` (plugin name -> { clientUI, legacyCaps }).
 // Kernel service: `promptKinds` (Set of event kinds that are prompts answered by the user).
 
-export function loadLegacyPlugin(root, factory, legacyCtx, { coreOps = [] } = {}) {
+export function loadLegacyPlugin(root, factory, legacyCtx) {
   return root.plugin((ctx) => {
     const p = factory(legacyCtx);
     if (!p || typeof p.name !== 'string' || !p.name) throw new Error('plugin: needs a name');
@@ -27,9 +29,10 @@ export function loadLegacyPlugin(root, factory, legacyCtx, { coreOps = [] } = {}
     const set = ctx.inject('promptKinds');
     if (set) for (const k of p.promptKinds || []) { if (!set.has(k)) ctx.effect(() => { set.add(k); return () => set.delete(k); }); }
     for (const [op, fn] of Object.entries(p.ops || {})) {
-      if (coreOps.includes(op) || ctx.registry('ops').has(op)) throw new Error(`plugin ${name}: op "${op}" is already taken`);
+      if (ctx.registry('ops').has(op)) throw new Error(`plugin ${name}: op "${op}" is already taken`);
       ctx.add('ops', op, fn);
     }
+    for (const [cmd, c] of Object.entries(p.commands || {})) ctx.add('commands', cmd, c);
     if (p.start) ctx.on('start', () => p.start());
     if (p.onRun) ctx.on('run/created', (run) => p.onRun(run));
     if (p.onLine) ctx.on('run/line', (run, line) => p.onLine(run, line));

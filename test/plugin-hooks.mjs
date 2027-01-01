@@ -32,6 +32,7 @@ fs.writeFileSync(P2, note + `export default () => ({
   versionTag: () => '~two',
   info: () => ({ two: 2 }),
   promptKinds: ['customprompt'],
+  commands: { hello: { run: async (p) => ({ status: 200, body: { hi: p.who || 'there' } }) }, nohandler: {} },
 });\n`);
 fs.writeFileSync(P3, note + `export default () => ({
   name: 'gated',
@@ -112,4 +113,15 @@ test('a plugin can declare prompt kinds; the core ones stay', async () => {
   const a = await chat({ prompt: 'perm', caps: [] });
   const ev = await fetch(srv.base + `/api/events?id=${a.id}&after=0`, { headers: H }).then((r) => r.text());
   assert.ok(!/"kind":"permission"/.test(ev), 'answered permission is skipped on replay');
+});
+
+test('plugin commands are listed by `commands` and run by `command`; a command without run() is listed only', async () => {
+  const { connect } = await import('../web/rpc.mjs');
+  const ws = connect({ url: srv.base.replace(/^http/, 'ws') + '/ws', token: 'test', insecure: true });
+  const list = (await ws.remote.call('commands', { cwd: fx.files })).body;
+  assert.ok(list.includes('hello') && list.includes('nohandler') && list.includes('compact'), 'plugin commands join the agent\'s');
+  assert.deepEqual((await ws.remote.call('command', { name: 'hello', params: { who: 'om' } })).body, { hi: 'om' });
+  assert.equal((await ws.remote.call('command', { name: 'nohandler' })).status, 404);
+  assert.equal((await ws.remote.call('command', { name: 'constructor' })).status, 404);
+  ws.close();
 });

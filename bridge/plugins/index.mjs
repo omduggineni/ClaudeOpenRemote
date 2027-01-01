@@ -37,6 +37,7 @@
 //   versionTag(sessionId) -> string       appended to a session's cache version (change it when filterPage's output would change)
 //   displayInput(toolName, input) -> input   what the approval card shows for a tool call
 //   ops: { name: async (params, { signal }) -> { status, body } }   extra device ops (no core op can be overridden)
+//   commands: { name: { run(params, { signal }) -> { status, body } } }   commands the PWA's slash bar lists (op `commands`) and runs (op `command`, params { name, params })
 //   start()                   background work (sockets, timers); called once, before live runs are adopted
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';

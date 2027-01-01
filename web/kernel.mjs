@@ -18,7 +18,7 @@
 //
 // Events run their listeners in registration order (= plugin load order). How failures behave depends on what the event is for:
 //   emit       strict: a throwing listener throws to the caller (the listeners before it have run). For steps the caller depends on.
-//   notify     observers: a throwing listener is logged, the others still run.
+//   notify     observers: a throwing listener (or an async one that rejects) is logged, the others still run.
 //   waterfall  fn(value, ...args) -> new value (undefined = unchanged). Strict. For filters and rewriters.
 //   bail       the first listener result that is not undefined / null wins. Strict. For vetoes.
 //   collect    every listener result that is not undefined, as an array. Strict.
@@ -96,7 +96,12 @@ export class Context {
   }
   once(event, fn) { const off = this.on(event, (...a) => { off(); return fn(...a); }); return off; }
   _list(event) { return [...(this._s.listeners.get(event) || [])]; } // (a snapshot: listeners may come and go while it runs)
-  _notifyListeners(event, ...a) { for (const { fn, owner } of this._list(event)) { try { fn.call(owner, ...a); } catch (e) { this._s.log(`${owner.name}: ${event} failed:`, e?.message || e); } } }
+  _notifyListeners(event, ...a) {
+    for (const { fn, owner } of this._list(event)) {
+      const fail = (e) => this._s.log(`${owner.name}: ${event} failed:`, e?.message || e);
+      try { const r = fn.call(owner, ...a); if (r && typeof r.catch === 'function') r.catch(fail); } catch (e) { fail(e); } // (an async listener's rejection too: nothing awaits it)
+    }
+  }
   emit(event, ...a) { for (const { fn, owner } of this._list(event)) fn.call(owner, ...a); }
   notify(event, ...a) { this._notifyListeners(event, ...a); }
   waterfall(event, value, ...a) { for (const { fn, owner } of this._list(event)) { const r = fn.call(owner, value, ...a); if (r !== undefined) value = r; } return value; }

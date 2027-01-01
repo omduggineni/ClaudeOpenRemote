@@ -631,64 +631,83 @@ async function acpPage(ps, p) {
 }
 const err = (status, error, extra) => ({ status, body: { error, ...extra } });
 
+// The device's own ops, registered like any plugin's (`ops` registry). Names are the wire protocol: they never change.
+const CORE_OPS = {
+  async info(p = {}, { signal } = {}) { // `harnesses` only when there is a choice (or it is not Claude Code), so a Claude-only device answers exactly as before
+    const hs = enabledHarnesses(), multi = hs.length !== 1 || hs[0].id !== 'claude';
+    return ok(Object.assign({ name: os.hostname().replace(/\.local$/, ''), folders: folders(), version: 3, attachments: true }, multi ? { harnesses: describeHarnesses() } : {}, ...kernel.collect('info')));
+  },
+  async sessions(p = {}, { signal } = {}) {
+    // mark sessions that currently have a live run (and whether it is blocked on an approval/question)
+    const live = new Map(); for (const r of runs.values()) if (!r.done && r.sessionId) live.set(r.sessionId, r);
+    const acp = enabledHarnesses().some((h) => h.kind === 'acp') ? (await acpStore.rows().catch(() => [])).map(({ raw, ...x }) => x) : [];
+    return ok([...listSessions(), ...acp].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, acp.length ? 150 : 100).map((x) => { const r = live.get(x.id); return r ? { ...x, updatedAt: Math.max(x.updatedAt, r.activityAt || 0), running: true, waiting: r.pending.size > 0 } : x; })
+      .sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || b.updatedAt - a.updatedAt));
+  },
+  async status(p = {}, { signal } = {}) {
+    return ok({ at: Date.now(), sessions: statusSnapshot() }); // every session: { id, version, updatedAt, running, waiting }
+  },
+  async sessionMeta(p = {}, { signal } = {}) { // params: { ids } -> { id, title, cwd } (title null: no user prompt yet) for the sessions a cache has not seen
+    const out = [];
+    for (const id of (Array.isArray(p.ids) ? p.ids : []).slice(0, 200)) {
+      const ps = parseSid(id);
+      if (ps && ps.h !== 'claude') { if (!acpStore.rowOf(id)) await acpStore.rows(); const r = acpStore.rowOf(id); if (r) out.push({ id, title: r.title, cwd: r.cwd }); continue; }
+      const f = typeof id === 'string' && findTranscript(id); if (!f) continue;
+      let h = null; try { h = sessionMetaOf(f, fs.statSync(f)); } catch {}
+      out.push({ id, title: h?.title ?? null, cwd: h?.cwd ?? null });
+    }
+    return ok(out);
+  },
+  async session(p = {}, { signal } = {}) { // params: { id, limit: string|null, before: string|null, withVersion?: true (adds `version`: the cache key of what is returned) }
+    const ps = parseSid(p.id);
+    if (ps && ps.h !== 'claude') return acpPage(ps, p);
+    const f = findTranscript(p.id); if (!f) return err(404, 'not found');
+    const version = p.withVersion ? sessionVersion(f, p.id) : undefined; // taken BEFORE reading: the content is at least this new
+    const shown = (body) => kernel.waterfall('page/filter', body, p.id); // (e.g. session secrets masked)
+    if (p.limit == null) return ok(shown(parseTranscript(f))); // legacy: whole transcript
+    // paged: the `limit` items ending just before index `before` (default: the end). Indexes count from the start, so they stay valid as the chat grows.
+    const { cwd, title, items } = transcriptItems(f), total = items.length;
+    const limit = Math.min(Math.max(Number(p.limit) || 60, 1), 500);
+    const end = Math.min(Math.max(Number(p.before ?? total) || 0, 0), total), start = Math.max(0, end - limit);
+    return ok(shown({ cwd, title, total, start, items: items.slice(start, end), ...(version ? { version } : {}) }));
+  },
+  async runs(p = {}, { signal } = {}) {
+    return ok([...runs.values()].filter((r) => !r.done).map((r) => ({ chatId: r.id, sessionId: r.sessionId, cwd: r.cwd, seq: r.seq, startedAt: r.startedAt })));
+  },
+  async attachments(p = {}, { signal } = {}) { // resolve marker paths -> signed URLs + metadata
+    const items = (Array.isArray(p.paths) ? p.paths : []).slice(0, 50).map((x) => { const real = resolveFile(x, p.cwd); return { path: x, ...(real ? describeFile(real) : { missing: true }) }; });
+    return ok(items);
+  },
+  async permission(p = {}, { signal } = {}) {
+    return ok({ ok: answerPermission(p) });
+  },
+  async answer(p = {}, { signal } = {}) {
+    return ok({ ok: answerQuestion(p) });
+  },
+  async btw(p = {}, { signal } = {}) {
+       if (!p.question || typeof p.question !== 'string') return err(400, 'question required');
+    if (p.sessionId && parseSid(p.sessionId)?.h !== 'claude' && parseSid(p.sessionId)) return ok({ answer: '/btw is only available in Claude Code sessions.', isError: true });
+    return runBtw(p, signal);
+  },
+  async commands(p = {}, { signal } = {}) {
+    const cwd = p.cwd || '', h = (p.sessionId && parseSid(p.sessionId)?.h) || (harnessById(p.harness) ? p.harness : 'claude');
+    const mine = [...commandsCache.entries()].filter(([k]) => h === 'claude' ? !k.includes('\0') : k.startsWith(h + '\0')).map(([, v]) => v);
+    const names = new Set([...(h === 'claude' ? CLIENT_COMMANDS : ['compact', 'clear', 'model']), ...(commandsCache.get(cmdKey(h, cwd)) || mine[0] || [])]);
+    for (const k of kernel.registry('commands').keys()) names.add(k); // (plugins add commands: ctx.add('commands', name, { run(params, { signal }) }))
+    return ok([...names].filter((n) => !n.startsWith('__')).sort());
+  },
+  async command(p = {}, { signal } = {}) { // run a command a plugin registered in the `commands` registry (ordinary slash commands are prompts to the agent)
+    const c = typeof p.name === 'string' ? kernel.registry('commands').get(p.name) : null;
+    if (!c || typeof c.run !== 'function') return err(404, 'unknown command');
+    return c.run(p.params ?? {}, { signal });
+  },
+  async cancel(p = {}, { signal } = {}) {
+    runs.get(p.requestId)?.write({ kill: 'SIGINT' }); return ok({ ok: true });
+  },
+};
+
 async function call(op, p = {}, { signal } = {}) {
-  switch (op) {
-    case 'info': { // `harnesses` only when there is a choice (or it is not Claude Code), so a Claude-only device answers exactly as before
-      const hs = enabledHarnesses(), multi = hs.length !== 1 || hs[0].id !== 'claude';
-      return ok(Object.assign({ name: os.hostname().replace(/\.local$/, ''), folders: folders(), version: 3, attachments: true }, multi ? { harnesses: describeHarnesses() } : {}, ...kernel.collect('info')));
-    }
-    case 'sessions': {
-      // mark sessions that currently have a live run (and whether it is blocked on an approval/question)
-      const live = new Map(); for (const r of runs.values()) if (!r.done && r.sessionId) live.set(r.sessionId, r);
-      const acp = enabledHarnesses().some((h) => h.kind === 'acp') ? (await acpStore.rows().catch(() => [])).map(({ raw, ...x }) => x) : [];
-      return ok([...listSessions(), ...acp].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, acp.length ? 150 : 100).map((x) => { const r = live.get(x.id); return r ? { ...x, updatedAt: Math.max(x.updatedAt, r.activityAt || 0), running: true, waiting: r.pending.size > 0 } : x; })
-        .sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || b.updatedAt - a.updatedAt));
-    }
-    case 'status': return ok({ at: Date.now(), sessions: statusSnapshot() }); // every session: { id, version, updatedAt, running, waiting }
-    case 'sessionMeta': { // params: { ids } -> { id, title, cwd } (title null: no user prompt yet) for the sessions a cache has not seen
-      const out = [];
-      for (const id of (Array.isArray(p.ids) ? p.ids : []).slice(0, 200)) {
-        const ps = parseSid(id);
-        if (ps && ps.h !== 'claude') { if (!acpStore.rowOf(id)) await acpStore.rows(); const r = acpStore.rowOf(id); if (r) out.push({ id, title: r.title, cwd: r.cwd }); continue; }
-        const f = typeof id === 'string' && findTranscript(id); if (!f) continue;
-        let h = null; try { h = sessionMetaOf(f, fs.statSync(f)); } catch {}
-        out.push({ id, title: h?.title ?? null, cwd: h?.cwd ?? null });
-      }
-      return ok(out);
-    }
-    case 'session': { // params: { id, limit: string|null, before: string|null, withVersion?: true (adds `version`: the cache key of what is returned) }
-      const ps = parseSid(p.id);
-      if (ps && ps.h !== 'claude') return acpPage(ps, p);
-      const f = findTranscript(p.id); if (!f) return err(404, 'not found');
-      const version = p.withVersion ? sessionVersion(f, p.id) : undefined; // taken BEFORE reading: the content is at least this new
-      const shown = (body) => kernel.waterfall('page/filter', body, p.id); // (e.g. session secrets masked)
-      if (p.limit == null) return ok(shown(parseTranscript(f))); // legacy: whole transcript
-      // paged: the `limit` items ending just before index `before` (default: the end). Indexes count from the start, so they stay valid as the chat grows.
-      const { cwd, title, items } = transcriptItems(f), total = items.length;
-      const limit = Math.min(Math.max(Number(p.limit) || 60, 1), 500);
-      const end = Math.min(Math.max(Number(p.before ?? total) || 0, 0), total), start = Math.max(0, end - limit);
-      return ok(shown({ cwd, title, total, start, items: items.slice(start, end), ...(version ? { version } : {}) }));
-    }
-    case 'runs': return ok([...runs.values()].filter((r) => !r.done).map((r) => ({ chatId: r.id, sessionId: r.sessionId, cwd: r.cwd, seq: r.seq, startedAt: r.startedAt })));
-    case 'attachments': { // resolve marker paths -> signed URLs + metadata
-      const items = (Array.isArray(p.paths) ? p.paths : []).slice(0, 50).map((x) => { const real = resolveFile(x, p.cwd); return { path: x, ...(real ? describeFile(real) : { missing: true }) }; });
-      return ok(items);
-    }
-    case 'permission': return ok({ ok: answerPermission(p) });
-    case 'answer': return ok({ ok: answerQuestion(p) });
-    case 'btw':
-      if (!p.question || typeof p.question !== 'string') return err(400, 'question required');
-      if (p.sessionId && parseSid(p.sessionId)?.h !== 'claude' && parseSid(p.sessionId)) return ok({ answer: '/btw is only available in Claude Code sessions.', isError: true });
-      return runBtw(p, signal);
-    case 'commands': {
-      const cwd = p.cwd || '', h = (p.sessionId && parseSid(p.sessionId)?.h) || (harnessById(p.harness) ? p.harness : 'claude');
-      const mine = [...commandsCache.entries()].filter(([k]) => h === 'claude' ? !k.includes('\0') : k.startsWith(h + '\0')).map(([, v]) => v);
-      const names = new Set([...(h === 'claude' ? CLIENT_COMMANDS : ['compact', 'clear', 'model']), ...(commandsCache.get(cmdKey(h, cwd)) || mine[0] || [])]);
-      return ok([...names].filter((n) => !n.startsWith('__')).sort());
-    }
-    case 'cancel': runs.get(p.requestId)?.write({ kill: 'SIGINT' }); return ok({ ok: true });
-  }
-  const pop = pluginOps.get(op); if (pop) return pop(p, { signal });
+  const fn = pluginOps.get(op); if (fn) return fn(p, { signal });
   return err(404, 'not found');
 }
 
@@ -729,9 +748,9 @@ export function createDevice({ fileKey, coordinator = null } = {}) {
   FILE_KEY = fileKey;
   if (!loaded) { // (one device per process: plugins are created once)
     loaded = true;
-    const CORE_OPS = ['info', 'sessions', 'status', 'sessionMeta', 'session', 'runs', 'attachments', 'permission', 'answer', 'btw', 'commands', 'cancel'];
+    for (const [name, fn] of Object.entries(CORE_OPS)) kernel.add('ops', name, fn); // (before the plugins: their ops cannot take a core name)
     const legacyCtx = { runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR, harness: harnessById, coordinator: coordinator || { call: async () => ({ status: 503, body: { error: 'no coordinator' } }) } };
-    for (const f of pluginFactories) loadLegacyPlugin(kernel, f, legacyCtx, { coreOps: CORE_OPS });
+    for (const f of pluginFactories) loadLegacyPlugin(kernel, f, legacyCtx);
   }
   return { start, call, stream, file: serveFile };
 }

@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Context, createRegistry } from '../web/kernel.mjs';
+import { loadLegacyPlugin } from '../bridge/plugins/legacy.mjs';
 
 const quiet = () => { const root = new Context(); const logs = []; root._s.log = (...a) => logs.push(a.join(' ')); root.logs = logs; return root; };
 
@@ -65,6 +66,12 @@ test('events: emit is strict and ordered, notify isolates failures', () => {
   seen.length = 0; root.notify('e'); assert.deepEqual(seen, [1, 3]); assert.match(root.logs[0], /boom/);
 });
 
+test('notify also logs a rejected promise of an async listener (no unhandled rejection)', async () => {
+  const root = quiet(); let late = false;
+  root.on('e', async () => { await null; throw new Error('async boom'); }); root.on('e', () => { late = true; });
+  root.notify('e'); await new Promise((r) => setTimeout(r, 10)); assert.ok(late); assert.match(root.logs[0], /async boom/);
+});
+
 test('prepend puts a listener first', () => {
   const root = quiet(), seen = []; root.on('e', () => seen.push('b')); root.on('e', () => seen.push('a'), { prepend: true }); root.emit('e'); assert.deepEqual(seen, ['a', 'b']);
 });
@@ -116,4 +123,20 @@ test('registry: unique keys, change notifications, owner removal', () => {
 
 test('a plugin given an object without apply() is refused', () => {
   assert.throws(() => quiet().plugin({ name: 'x' }), /needs a function/);
+});
+
+test('legacy plugin loader: a plugin cannot take an op that is already registered, and leaves nothing behind when refused', () => {
+  const root = quiet(); root.add('ops', 'info', () => 1);
+  assert.throws(() => loadLegacyPlugin(root, () => ({ name: 'greedy', ops: { mine: () => 2, info: () => 3 }, filterEvent() {} }), {}), /op "info" is already taken/);
+  assert.ok(!root.registry('ops').has('mine'), 'its other op was undone'); assert.ok(!root.hasListeners('run/filter')); assert.ok(!root.registry('activation').has('greedy'));
+  assert.throws(() => loadLegacyPlugin(root, () => ({}), {}), /needs a name/);
+});
+
+test('legacy plugin loader: disposing unloads every hook, op, command and prompt kind', () => {
+  const root = quiet(), kinds = new Set(['permission']); root.provide('promptKinds', kinds);
+  const h = loadLegacyPlugin(root, () => ({ name: 'p', promptKinds: ['x', 'permission'], ops: { a: 1 }, commands: { c: {} }, onRun() {}, reviewPermission() {}, info: () => ({}) }), {});
+  assert.ok(kinds.has('x') && root.hasListeners('run/created') && root.registry('commands').has('c') && root.registry('ops').has('a'));
+  h.dispose();
+  assert.deepEqual([...kinds], ['permission'], 'a kind the core already had is not removed'); assert.ok(!root.hasListeners('run/created') && !root.hasListeners('permission/review') && !root.hasListeners('info'));
+  assert.ok(!root.registry('commands').has('c') && !root.registry('ops').has('a') && !root.registry('activation').has('p'));
 });
