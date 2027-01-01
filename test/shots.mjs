@@ -2,6 +2,7 @@
 // Drives the real PWA in Chromium against a running test bridge (node test/browser-server.mjs) and records screenshots + DOM facts for the
 // screens that matter: home, a chat, the slash bar, the Extensions menu, an approval card, and the result after approving.
 //   node test/shots.mjs <base url> <out dir>       e.g. node test/shots.mjs https://127.0.0.1:7996 ../kernel-logs/shots-base
+// Use a FRESH test bridge (browser-kernel.mjs leaves runs behind that this would trip over).
 // Prints the DOM facts as JSON (compare two runs with diff) and exits non-zero when an expected element is missing.
 import fs from 'node:fs';
 import path from 'node:path';
