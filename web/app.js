@@ -569,7 +569,9 @@ async function answerQuestion(requestId, answers) {
 
 // ---------- extensions: optional features, each an ES module in web/ext/ (listed in web/ext/index.mjs), imported in-page before the first
 // render. A module default-exports a factory: (host) => ({ ...extension })
-// host: { api(path, body?, dev?), esc(text) }. The extension object (all but `id`/`name` optional):
+// host: { api(path, body?, dev?), call(op, params?, dev?) (any device op, e.g. a plugin's own; -> { status, body }), esc(text),
+//         state() -> { chat, dev, devices } (the chat on screen or null, the home screen's computer, the computer list) }.
+// The extension object (all but `id`/`name` optional):
 //   id, name                          id = the name of the bridge plugin (bridge/plugins/) it is the UI of. Every run this client starts
 //                                     announces the loaded ids (`extensions`), and the bridge only activates a plugin for runs whose client has its UI.
 //   available(info) -> bool           whether the computer (its `info` reply) has the feature; decides if its menu items are shown
@@ -578,10 +580,18 @@ async function answerQuestion(requestId, answers) {
 //   menu(chat) -> [{ icon, label, run() }]   items in the chat's Extensions menu (🧩 in the header)
 //   onCancel(chat, requestId)         a prompt was answered elsewhere or withdrawn
 //   onLeave()                         the chat was closed or its run ended: close any dialog
+async function extCall(op, params = {}, dev = S.dev) { return (await rpc()).remote.call(op, dev ? { ...params, device: dev } : params); }
+// Open a chat from outside the page (a tapped notification: sw.js posts it, or opens /#open=<json> when no window was left).
+function openFromLink(t) {
+  if (!t || typeof t !== 'object') return;
+  if (S.chat && t.sessionId && S.chat.sessionId === t.sessionId && (S.chat.dev || '') === (t.dev || S.chat.dev || '')) return; // already on screen
+  if (S.chat) { stopVoice(); closeExtMenu(); extLeave(); S.chat = null; }
+  if (t.sessionId) openChat(t.sessionId, t.cwd || S.folder, undefined, t.dev || undefined); else { refresh(); buildHome(); }
+}
 let EXTS = [], EXT_IDS = [], EXT_EVENTS = new Map(), PROMPT_KINDS = new Set(['permission', 'question']);
 async function loadExtensions() { // a broken extension is skipped (logged); the app runs without it
   let mods = {}; try { mods = await import('/ext/index.mjs'); } catch (e) { console.error('extensions failed to load', e); }
-  EXTS = Object.values(mods).map((f) => { try { return f({ api, esc }); } catch (e) { console.error('extension failed to start', e); return null; } }).filter(Boolean);
+  EXTS = Object.values(mods).map((f) => { try { return f({ api, call: extCall, esc, state: () => ({ chat: S.chat, dev: S.dev, devices: S.devices }) }); } catch (e) { console.error('extension failed to start', e); return null; } }).filter(Boolean);
   EXT_IDS = EXTS.map((x) => x.id);
   EXT_EVENTS = new Map(EXTS.flatMap((x) => Object.entries(x.events || {})));
   for (const x of EXTS) for (const k of x.promptKinds || []) PROMPT_KINDS.add(k);
@@ -761,4 +771,8 @@ function refreshVoiceUI() {
 
 // ---------- boot
 if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js');
-loadExtensions().then(() => { render(); if (S.token) { refresh(); setInterval(() => { if (!S.chat && !document.hidden) refresh(); }, 5000); } });
+navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'open' && S.token) openFromLink(e.data.chat); });
+loadExtensions().then(() => {
+  render(); if (S.token) { refresh(); setInterval(() => { if (!S.chat && !document.hidden) refresh(); }, 5000); }
+  const m = location.hash.match(/^#open=(.+)$/); if (m) { history.replaceState(null, '', location.pathname + location.search); if (S.token) try { openFromLink(JSON.parse(decodeURIComponent(m[1]))); } catch {} }
+});

@@ -1,7 +1,7 @@
 // Device plugins: optional features that hook into the device core (device.mjs) without the core knowing what they are.
 //
 // A plugin is an ES module running in the bridge process (no sandbox: it is trusted like the bridge itself). Its default export is a
-// factory: create(ctx) -> plugin object. Which plugins load: CR_PLUGINS, comma-separated, default "secrets"; empty = none. Each entry is
+// factory: create(ctx) -> plugin object. Which plugins load: CR_PLUGINS, comma-separated, default "secrets,push"; empty = none. Each entry is
 // either a name (this folder's `<name>.mjs`) or an absolute path to a module elsewhere. Loaded once per process, at import time.
 //
 // ctx (what the core gives a plugin):
@@ -23,6 +23,8 @@
 //   onRun(run)                a run was created or adopted after a restart
 //   onLine(run, line)         each parsed stream-json line of the CLI (after the core has tracked the session id)
 //   filterEvent(run, event)   may change an event in place before it is buffered or sent (e.g. redaction)
+//   onEvent(run, event)       observe an event after every filterEvent ran and it was sent (e.g. push notifications). Also called while
+//                             an adopted run is rebuilt after a restart (run.replaying is true then). Must not throw or block.
 //   filterPage(sessionId, body) -> body   may rewrite a transcript page before it leaves the device
 //   versionTag(sessionId) -> string       appended to a session's cache version (change it when filterPage's output would change)
 //   displayInput(toolName, input) -> input   what the approval card shows for a tool call
@@ -30,7 +32,7 @@
 //   start()                   background work (sockets, timers); called once, before live runs are adopted
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-const NAMES = (process.env.CR_PLUGINS ?? 'secrets').split(',').map((s) => s.trim()).filter(Boolean);
+const NAMES = (process.env.CR_PLUGINS ?? 'secrets,push').split(',').map((s) => s.trim()).filter(Boolean);
 const factories = [];
 for (const n of NAMES) {
   let spec;

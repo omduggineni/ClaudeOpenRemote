@@ -292,6 +292,7 @@ function emit(run, o) {
   o.seq = ++run.seq; run.events.push(o);
   if (run.events.length > 20000) run.events.shift();
   for (const s of run.subs) s.write(o);
+  for (const p of plugins) if (p.onEvent) try { p.onEvent(run, o); } catch (e) { console.error(`plugin ${p.name}: onEvent failed:`, e.message); } // (e.g. push notifications) sees the final, filtered event
 }
 
 // Attach an event sink ({ open, write, end }) to a run: replay what the client missed, then follow live. Returns { close } to detach.

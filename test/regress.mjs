@@ -19,6 +19,7 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import { route, connect } from '../web/rpc.mjs';
 import { TEST_DIR, BRIDGE, WORK, CERT, KEY, REF, CUR, sleep, SID, SID2, fixtures, server, federated, H } from './lib.mjs';
+process.env.CR_PLUGINS ??= 'secrets'; // the reference server predates the other plugins (e.g. push adds an `info` field): compare the same feature set
 const VARIANT_ARG = (process.argv.find((a) => a.startsWith('--variants=')) || '').slice(11);
 
 // ------------------------------------------------------------------ client helpers

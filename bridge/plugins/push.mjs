@@ -1,0 +1,118 @@
+// Push plugin: Web Push notifications to the phone when a run needs you (permission, question, secret request) or has finished / failed,
+// even when the PWA is closed. The PWA side (web/ext/push.mjs) subscribes the browser and registers the subscription here; the service
+// worker (web/sw.js) shows what arrives. This computer sends the pushes itself (bridge/webpush.mjs: VAPID + aes128gcm, no dependency),
+// straight to the browser's push service (Apple / Google / Mozilla / Microsoft only), so it works the same standalone or behind a coordinator.
+//
+// Stored in ~/.claude-remote (CR_HOME), mode 0600:
+//   push-vapid.json   this computer's VAPID key pair (created on first start). A browser subscription is bound to ONE key, so computers that
+//                     should notify the same phone must share it: copy the file, or point CR_PUSH_VAPID_FILE at a shared copy.
+//   push-subs.json    subscriptions: { endpoint, keys: { p256dh, auth }, dev, label, at }
+// CR_PUSH_SUBJECT: the VAPID `sub` claim the push services see (default a neutral placeholder; set a mailto: or https: URL of your own).
+//
+// Not notified: the chat the subscribing client has on screen (the PWA reports it with pushPresence while visible), replayed events of a
+// run adopted after a restart, and anything while no subscription exists. Payloads stay short (tool name, first line of the reply): they
+// are built from events after every other plugin's filterEvent (e.g. secret redaction) ran.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { generateVapidKeys, send, endpointAllowed, unb64u } from '../webpush.mjs';
+
+const DIR = path.join(process.env.CR_HOME || os.homedir(), '.claude-remote');
+const ok = (body) => ({ status: 200, body });
+const bad = (error) => ({ status: 400, body: { error } });
+const PRESENCE_MS = 30000; // a visible PWA reports every ~20 s
+const MAX_SUBS = 50;
+
+function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') console.error(`push: could not read ${file}:`, e.message); return null; } }
+function writeJson(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`; fs.writeFileSync(tmp, JSON.stringify(data, null, 1), { mode: 0o600 }); fs.renameSync(tmp, file);
+}
+const clip = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+
+export default function createPushPlugin({ runs }) {
+  const VAPID_FILE = process.env.CR_PUSH_VAPID_FILE || path.join(DIR, 'push-vapid.json');
+  const SUBS_FILE = path.join(DIR, 'push-subs.json');
+  const subject = process.env.CR_PUSH_SUBJECT || 'mailto:claude-remote@example.com';
+  let keys = null, subs = [];
+  const presence = new Map(); // endpoint -> { chatId, until }
+  const host = os.hostname().replace(/\.local$/, '');
+
+  function loadKeys() {
+    const k = readJson(VAPID_FILE);
+    if (k && unb64u(k.publicKey).length === 65 && unb64u(k.privateKey).length === 32) return (keys = { publicKey: k.publicKey, privateKey: k.privateKey });
+    if (k) console.error(`push: ${VAPID_FILE} is not a VAPID key pair; notifications are off`);
+    else { keys = generateVapidKeys(); writeJson(VAPID_FILE, keys); console.log(`push: created a VAPID key pair in ${VAPID_FILE}`); }
+    return keys;
+  }
+  const saveSubs = () => { try { writeJson(SUBS_FILE, subs); } catch (e) { console.error('push: could not save subscriptions:', e.message); } };
+  const find = (endpoint) => subs.find((s) => s.endpoint === endpoint);
+
+  // What an event is worth telling the phone about (null: nothing). `tag` makes a newer notification replace an older one of the same thing.
+  function notification(run, e) {
+    const where = clip(path.basename(run.cwd || '') || host, 40);
+    switch (e.kind) {
+      case 'permission': return { title: `Approve ${clip(e.tool, 40)}? · ${where}`, body: 'Claude is waiting for your permission.', tag: `p-${e.requestId}`, urgency: 'high' };
+      case 'question': return { title: `Claude has a question · ${where}`, body: clip(e.questions?.[0]?.question, 140) || 'Claude is waiting for your answer.', tag: `q-${e.requestId}`, urgency: 'high' };
+      case 'secret': return { title: `Claude asks for $${clip(e.name, 40)} · ${where}`, body: clip(e.description, 140) || 'Open the chat to enter it.', tag: `s-${e.requestId}`, urgency: 'high' };
+      case 'done': return { title: `${e.isError ? 'Claude stopped with an error' : 'Claude finished'} · ${where}`, body: clip(e.text, 160) || 'Done.', tag: `d-${run.id}` };
+      case 'error': return { title: `Claude failed · ${where}`, body: clip(e.text, 160), tag: `d-${run.id}` };
+      default: return null;
+    }
+  }
+
+  async function deliver(sub, payload, urgency) {
+    try {
+      const r = await send(sub, payload, { keys, subject }, { urgency, ttl: urgency === 'high' ? 4 * 3600 : 24 * 3600 });
+      if (r.status === 404 || r.status === 410) { subs = subs.filter((s) => s !== sub); saveSubs(); console.log(`push: subscription expired (${r.status}), removed`); }
+      else if (r.status >= 300) console.error(`push: ${new URL(sub.endpoint).host} answered ${r.status} ${r.reason}`);
+      return r;
+    } catch (err) { console.error(`push: send failed: ${err.message}`); return { status: 0, reason: err.message }; }
+  }
+
+  return {
+    name: 'push',
+    clientUI: false, // notifications are about every run on this computer, whichever client started it
+    info: () => (keys ? { push: { key: keys.publicKey } } : {}),
+    onEvent(run, e) {
+      if (run.replaying || !keys || !subs.length) return;
+      const n = notification(run, e); if (!n) return;
+      const now = Date.now();
+      for (const sub of subs) {
+        const p = presence.get(sub.endpoint);
+        if (p && p.until > now && p.chatId === run.id) continue; // the user is looking at this chat
+        deliver(sub, { title: n.title, body: n.body, tag: n.tag, chat: { chatId: run.id, sessionId: run.sessionId || null, cwd: run.cwd || '', dev: sub.dev || '' } }, n.urgency || 'normal');
+      }
+    },
+    ops: {
+      // -> { key, subscribed }: this computer's VAPID public key, and whether `endpoint` (the asking browser's subscription) is registered
+      pushStatus: async (p) => ok({ key: keys?.publicKey || null, subscribed: !!find(String(p.endpoint || '')), count: subs.length }),
+      pushSubscribe: async (p) => {
+        const s = p.subscription || {}, k = s.keys || {};
+        if (!keys) return bad('push is not configured on this computer');
+        if (p.key !== keys.publicKey) return bad('the subscription was made for another VAPID key');
+        if (!endpointAllowed(s.endpoint)) return bad('not a known push service');
+        try { if (unb64u(k.p256dh).length !== 65 || unb64u(k.auth).length < 16) throw 0; } catch { return bad('bad subscription keys'); }
+        const entry = { endpoint: s.endpoint, keys: { p256dh: String(k.p256dh), auth: String(k.auth) }, dev: clip(p.dev, 100), label: clip(p.label, 100), at: Date.now() };
+        subs = subs.filter((x) => x.endpoint !== s.endpoint); subs.push(entry);
+        if (subs.length > MAX_SUBS) subs = subs.slice(-MAX_SUBS);
+        saveSubs(); return ok({ ok: true });
+      },
+      pushUnsubscribe: async (p) => { const n = subs.length; subs = subs.filter((x) => x.endpoint !== p.endpoint); presence.delete(p.endpoint); if (subs.length !== n) saveSubs(); return ok({ ok: subs.length !== n }); },
+      pushPresence: async (p) => { // the PWA is visible with chat `chatId` on screen (null: the home screen), or hidden (visible: false)
+        const e = String(p.endpoint || ''); if (!find(e)) return ok({ ok: false });
+        if (p.visible === false) presence.delete(e); else presence.set(e, { chatId: typeof p.chatId === 'string' ? p.chatId : null, until: Date.now() + PRESENCE_MS });
+        return ok({ ok: true });
+      },
+      pushTest: async (p) => {
+        const sub = find(String(p.endpoint || '')); if (!sub) return bad('not subscribed');
+        const r = await deliver(sub, { title: `Test from ${host}`, body: 'Notifications from this computer work.', tag: 'test', chat: null }, 'normal');
+        return ok({ ok: r.status >= 200 && r.status < 300, status: r.status, reason: r.reason }); // (reason: e.g. Apple's "BadJwtToken")
+      },
+    },
+    start() {
+      try { loadKeys(); } catch (e) { console.error('push: could not set up the VAPID key:', e.message); }
+      const s = readJson(SUBS_FILE); if (Array.isArray(s)) subs = s.filter((x) => x && endpointAllowed(x.endpoint) && x.keys);
+    },
+  };
+}
