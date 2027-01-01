@@ -208,3 +208,5 @@ html,body{max-width:100%;overflow-x:hidden}
 .a img,.a video{max-width:100%;height:auto}
 .tool summary{min-width:0}.tool summary span{min-width:0}
 .tool details,.tool{overflow:hidden}
+.xmenu{position:fixed;z-index:60;min-width:200px;background:var(--card);border:1px solid var(--stroke);border-radius:16px;padding:6px;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+.xmenu button{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:11px 12px;border-radius:11px;font-size:15px}.xmenu button:active,.xmenu button:hover{background:var(--pill)}.xmenu .xi{width:22px;text-align:center}

@@ -496,15 +496,15 @@ function renderChat(keepScroll) { return document.getElementById('msgs') ? updat
 const chatTitleHTML = (c) => esc(base(c.cwd)) + (S.devices.length > 1 && devName(c.dev) ? `<small class="devtag">${esc(devName(c.dev))}</small>` : '');
 function buildChat() {
   const c = S.chat;
-  $app.innerHTML = `<div class="screen"><div class="chat-head"><button class="circle sm" id="back" aria-label="Back">‹</button><b>${chatTitleHTML(c)}</b>${S.info?.secrets ? '<button class="circle sm" id="keys" aria-label="Session secrets" title="Session secrets">🔑</button>' : '<span class="sm-sp"></span>'}</div>
+  $app.innerHTML = `<div class="screen"><div class="chat-head"><button class="circle sm" id="back" aria-label="Back">‹</button><b>${chatTitleHTML(c)}</b>${extButtonHTML()}</div>
     <div class="msgs" id="msgs"></div>${composerHTML('reply', 'Reply', false)}</div>`;
   const m = document.getElementById('msgs');
   m.addEventListener('scroll', () => { if (m.scrollTop < 400 && S.chat?.histStart && !S.chat.histErr) loadOlder(); }, { passive: true });
   m.addEventListener('toggle', (e) => { const d = e.target; if (d.matches?.('details.tool')) (d.open ? S.chat.open.add(d.dataset.id) : S.chat.open.delete(d.dataset.id)); }, true);
   m.addEventListener('click', async (e) => { const b = e.target.closest('.cpy'); if (!b) return;
     const ok = await copyText(b.closest('.cb').querySelector('code').textContent); b.textContent = ok ? 'Copied' : 'Copy failed'; setTimeout(() => { if (b.isConnected) b.textContent = 'Copy'; }, 1500); });
-  document.getElementById('back').onclick = () => { stopVoice(); closeSecretDialogs(); S.chat = null; refresh(); buildHome(); };
-  const kb = document.getElementById('keys'); if (kb) kb.onclick = () => showSecretList(S.chat);
+  document.getElementById('back').onclick = () => { stopVoice(); closeExtMenu(); extLeave(); S.chat = null; refresh(); buildHome(); };
+  const xb = document.getElementById('exts'); if (xb) xb.onclick = (ev) => { ev.stopPropagation(); toggleExtMenu(xb, S.chat); };
   wireComposer('reply', sendChat);
   updateMsgs(false);
 }
@@ -567,38 +567,39 @@ async function answerQuestion(requestId, answers) {
   await api('/api/answer', { chatId: c.reqId, requestId, answers, dismiss: !answers }, c.dev);
 }
 
-// ---------- secrets: Claude asks for a password / API key. The value goes straight from this input to the bridge (HTTPS over
-// the tailnet); it is never put in the chat model, localStorage or the DOM outside the input, and the input is cleared on submit.
-const secretDialogs = new Map(); // requestId -> overlay element
-function closeSecretDialog(rid) { const d = secretDialogs.get(rid); if (d) { d.querySelectorAll('input').forEach((i) => (i.value = '')); d.remove(); secretDialogs.delete(rid); } }
-const closeSecretDialogs = () => [...secretDialogs.keys()].forEach(closeSecretDialog);
-function showSecretDialog(c, e) {
-  if (secretDialogs.has(e.requestId)) return;
-  const d = document.createElement('div'); d.className = 'sdlg';
-  d.innerHTML = `<form class="sbox" autocomplete="off"><h3>🔑 Claude is asking for a secret</h3>
-    <div class="sname"><code>$${esc(e.name)}</code>${e.replace ? ' <small>(replace existing)</small>' : ''}</div>
-    ${e.description ? `<div class="sdesc">${esc(e.description)}</div>` : ''}
-    <div class="srow"><input class="sval" type="password" name="cr-secret-${Math.random().toString(36).slice(2)}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="Paste or type the value"><button type="button" class="sshow" aria-label="Show">👁</button></div>
-    <label class="skeep"><input type="checkbox" class="spersist" checked> Remember for this session (encrypted on your Mac)</label>
-    <div class="snote">Claude can use it in commands as <code>$${esc(e.name)}</code> but never sees the value. Only enter it if you expected this request.</div>
-    <div class="acts"><button class="allow" type="submit" disabled>Save</button><button class="deny" type="button" data-no>Decline</button></div></form>`;
-  document.body.appendChild(d); secretDialogs.set(e.requestId, d);
-  const inp = d.querySelector('.sval'), save = d.querySelector('[type=submit]');
-  inp.oninput = () => (save.disabled = !inp.value);
-  d.querySelector('.sshow').onclick = () => (inp.type = inp.type === 'password' ? 'text' : 'password');
-  const send = async (body) => { closeSecretDialog(e.requestId); try { await api('/api/secret', { chatId: c.reqId, requestId: e.requestId, ...body }, c.dev); } catch {} };
-  d.querySelector('form').onsubmit = (ev) => { ev.preventDefault(); if (!inp.value) return; const value = inp.value, persist = d.querySelector('.spersist').checked; inp.value = ''; send({ value, persist }); };
-  d.querySelector('[data-no]').onclick = () => send({ cancel: true });
-  setTimeout(() => inp.focus(), 50);
+// ---------- extensions: optional features, each an ES module in web/ext/ (listed in web/ext/index.mjs), imported in-page before the first
+// render. A module default-exports a factory: (host) => ({ ...extension })
+// host: { api(path, body?, dev?), esc(text) }. The extension object (all but `id`/`name` optional):
+//   id, name                          id = the name of the bridge plugin (bridge/plugins/) it is the UI of. Every run this client starts
+//                                     announces the loaded ids (`extensions`), and the bridge only activates a plugin for runs whose client has its UI.
+//   available(info) -> bool           whether the computer (its `info` reply) has the feature; decides if its menu items are shown
+//   events: { kind: (chat, event, visible) }   run events this extension handles (visible: the chat is the one on screen)
+//   promptKinds: [kind]               of those, the ones that are prompts re-delivered until answered (never dropped as already seen)
+//   menu(chat) -> [{ icon, label, run() }]   items in the chat's Extensions menu (🧩 in the header)
+//   onCancel(chat, requestId)         a prompt was answered elsewhere or withdrawn
+//   onLeave()                         the chat was closed or its run ended: close any dialog
+let EXTS = [], EXT_IDS = [], EXT_EVENTS = new Map(), PROMPT_KINDS = new Set(['permission', 'question']);
+async function loadExtensions() { // a broken extension is skipped (logged); the app runs without it
+  let mods = {}; try { mods = await import('/ext/index.mjs'); } catch (e) { console.error('extensions failed to load', e); }
+  EXTS = Object.values(mods).map((f) => { try { return f({ api, esc }); } catch (e) { console.error('extension failed to start', e); return null; } }).filter(Boolean);
+  EXT_IDS = EXTS.map((x) => x.id);
+  EXT_EVENTS = new Map(EXTS.flatMap((x) => Object.entries(x.events || {})));
+  for (const x of EXTS) for (const k of x.promptKinds || []) PROMPT_KINDS.add(k);
 }
-async function showSecretList(c) {
-  if (!c.sessionId) return alert('No secrets yet: Claude will ask when it needs one.');
-  const list = await api('/api/secrets?sessionId=' + encodeURIComponent(c.sessionId), undefined, c.dev).catch(() => []);
-  const d = document.createElement('div'); d.className = 'sdlg';
-  const draw = () => { d.innerHTML = `<div class="sbox"><h3>🔑 Session secrets</h3>${list.length ? list.map((x, i) => `<div class="srow2"><div><code>$${esc(x.name)}</code><small>${esc(x.desc || '')}${x.persist ? '' : ' · memory only'}</small></div><button data-del="${i}" class="deny">Forget</button></div>`).join('') : '<div class="sdesc">None saved for this session. Claude asks when it needs one.</div>'}<div class="snote">Values are never shown. They are injected into Claude's shell commands and scrubbed from all output.</div><div class="acts"><button data-close>Close</button></div></div>`;
-    d.querySelector('[data-close]').onclick = () => d.remove();
-    d.querySelectorAll('[data-del]').forEach((b) => (b.onclick = async () => { const x = list[+b.dataset.del]; await api('/api/secrets/delete', { sessionId: c.sessionId, name: x.name }, c.dev); list.splice(+b.dataset.del, 1); draw(); })); };
-  draw(); document.body.appendChild(d);
+const extItems = (c) => EXTS.filter((x) => x.available?.(S.info)).flatMap((x) => (x.menu?.(c) || []).map((it) => ({ ...it, ext: x.name })));
+const extLeave = () => EXTS.forEach((x) => x.onLeave?.());
+const extButtonHTML = () => (S.chat && extItems(S.chat).length ? '<button class="circle sm" id="exts" aria-label="Extensions" aria-haspopup="menu" title="Extensions">🧩</button>' : '<span class="sm-sp"></span>');
+let extMenu = null;
+function closeExtMenu() { if (extMenu) { extMenu.remove(); extMenu = null; document.removeEventListener('click', closeExtMenu, true); } }
+function toggleExtMenu(btn, c) {
+  if (extMenu) return closeExtMenu();
+  const items = extItems(c); if (!items.length) return;
+  const m = document.createElement('div'); m.className = 'xmenu'; m.setAttribute('role', 'menu');
+  m.innerHTML = items.map((it, i) => `<button role="menuitem" data-i="${i}" title="${esc(it.ext)}"><span class="xi">${esc(it.icon || '•')}</span>${esc(it.label)}</button>`).join('');
+  const r = btn.getBoundingClientRect(); m.style.top = `${r.bottom + 6}px`; m.style.right = `${Math.max(8, innerWidth - r.right)}px`;
+  m.onclick = (ev) => { const b = ev.target.closest('[data-i]'); if (!b) return; ev.stopPropagation(); closeExtMenu(); items[+b.dataset.i].run(); };
+  document.body.appendChild(m); extMenu = m;
+  setTimeout(() => document.addEventListener('click', closeExtMenu, true)); // any other tap closes it
 }
 
 // ---------- chat streaming
@@ -624,7 +625,7 @@ async function sendChat(prompt) {
   // client-chosen run id: if the POST response is lost, retrying with the same id re-attaches instead of starting a second run
   const id = newId();
   c.msgs.push({ r: 'u', t: prompt, imgs: images.map((i) => i.url) }); c.error = null; c.lastSeq = 0; c.reqId = id; c.gotEvent = false; c.attached = false; c.offlineTries = 0;
-  await streamRun(streamOpener('chat', { id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: S.model, effort: S.effort, permissionMode: S.perm, caps: ['question', 'secret'] }, c.dev));
+  await streamRun(streamOpener('chat', { id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: S.model, effort: S.effort, permissionMode: S.perm, caps: ['question'], extensions: EXT_IDS }, c.dev));
 }
 
 async function streamRun(open) {
@@ -656,7 +657,7 @@ async function streamRun(open) {
     // if we never saw an event the server may not have received the POST: repeat it (same id = idempotent) instead of attaching
     open = c.gotEvent || c.attached ? attachOpener(c) : first;
   }
-  c.running = false; c.pending = []; c.questions = []; c.status = null; closeSecretDialogs();
+  c.running = false; c.pending = []; c.questions = []; c.status = null; extLeave();
   if (c.attached && c.sessionId) { try { await loadTranscript(c); } catch {} }
   show(c, true); refreshQuiet();
   if (S.voice.on && !c.error && S.chat === c) { const last = c.msgs.findLast((m) => m.r === 'a'); speak(last?.t || spoken, () => listen()); }
@@ -673,7 +674,7 @@ const refreshQuiet = () => { const dev = S.dev; return Promise.all([api('/api/se
 
 function onEvent(e, c) {
   let text = '';
-  if (e.seq && e.kind !== 'permission' && e.kind !== 'question' && e.kind !== 'secret') { if (e.seq <= c.lastSeq) return ''; c.lastSeq = e.seq; }
+  if (e.seq && !PROMPT_KINDS.has(e.kind)) { if (e.seq <= c.lastSeq) return ''; c.lastSeq = e.seq; }
   switch (e.kind) {
     case 'started': c.reqId = e.requestId; c.gotEvent = true; c.status = null; break;
     case 'session': c.sessionId = e.sessionId; break;
@@ -681,13 +682,13 @@ function onEvent(e, c) {
     case 'tool_use': addTool(c, e.parent, { id: e.id, name: e.name, t: e.input }); break;
     case 'tool_result': setToolResult(c, e.parent, e.id, e.text, e.isError); break;
     case 'permission': if (c.pending.some((p) => p.requestId === e.requestId)) return ''; c.pending.push(e); if (S.voice.on && S.chat === c) askPermByVoice(e); break;
-    case 'secret': if (S.chat === c) showSecretDialog(c, e); break; // never stored in c.msgs / localStorage; the value only lives in the dialog's input
-    case 'permission_cancelled': closeSecretDialog(e.requestId); c.pending = c.pending.filter((p) => p.requestId !== e.requestId); c.questions = (c.questions || []).filter((p) => p.requestId !== e.requestId); break;
+    case 'permission_cancelled': EXTS.forEach((x) => x.onCancel?.(c, e.requestId)); c.pending = c.pending.filter((p) => p.requestId !== e.requestId); c.questions = (c.questions || []).filter((p) => p.requestId !== e.requestId); break;
     case 'question': if ((c.questions ||= []).some((p) => p.requestId === e.requestId)) return ''; c.questions.push(e); break;
     case 'status': c.status = e.text; break;
     case 'compact': c.status = null; c.msgs.push({ r: 'c', t: `Conversation compacted${e.pre && e.post ? ` (${Math.round(e.pre / 1000)}k → ${Math.round(e.post / 1000)}k tokens)` : ''}` }); break;
     case 'done': c.sawDone = true; if (e.isError) c.error = e.text; else if (!c.attached && c.msgs[c.msgs.length - 1]?.r !== 'a' && e.text) c.msgs.push({ r: 'a', t: e.text }); break;
     case 'error': c.error = e.text; c.sawDone = true; break;
+    default: EXT_EVENTS.get(e.kind)?.(c, e, S.chat === c);
   }
   show(c, true); return text;
 }
@@ -760,4 +761,4 @@ function refreshVoiceUI() {
 
 // ---------- boot
 if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js');
-render(); if (S.token) { refresh(); setInterval(() => { if (!S.chat && !document.hidden) refresh(); }, 5000); }
+loadExtensions().then(() => { render(); if (S.token) { refresh(); setInterval(() => { if (!S.chat && !document.hidden) refresh(); }, 5000); } });

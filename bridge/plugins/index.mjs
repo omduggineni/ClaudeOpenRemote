@@ -1,0 +1,53 @@
+// Device plugins: optional features that hook into the device core (device.mjs) without the core knowing what they are.
+//
+// A plugin is an ES module running in the bridge process (no sandbox: it is trusted like the bridge itself). Its default export is a
+// factory: create(ctx) -> plugin object. Which plugins load: CR_PLUGINS, comma-separated, default "secrets"; empty = none. Each entry is
+// either a name (this folder's `<name>.mjs`) or an absolute path to a module elsewhere. Loaded once per process, at import time.
+//
+// ctx (what the core gives a plugin):
+//   runs        Map chatId -> run (read it; a run has id, sessionId, cwd, dir, caps (Set), pending (Map), done, write(obj))
+//   emit(run, event)   send an event to the run's clients (buffered for replay; goes through every plugin's filterEvent first)
+//   CLAUDE, RUNS_DIR, BRIDGE_DIR   the CLI binary, the runs folder, the bridge folder
+//
+// plugin object (every member optional except `name`):
+//   name                      short id, e.g. 'secrets'. Also the id of its PWA extension (web/ext/): see clientUI.
+//   clientUI                  default true: the plugin is active for a run only if the client that started it loaded the PWA extension
+//                             with the same id (the client can show its UI). false: active for every run.
+//   legacyCaps: [cap]         old client capabilities that also activate it (clients from before extensions were announced)
+//   promptKinds: [kind]       event kinds that are prompts answered by the user (like 'permission'): a replay skips them once answered.
+//                             A plugin keeps such a prompt in run.pending with a `type` (typed entries are never treated as permissions).
+//   info() -> {}              fields added to the `info` op's reply (how a client finds out the feature is there)
+//   runConfig({ id, caps, sessionId }) -> { settings?, mcpServers?, systemPrompt? } | null
+//                             extra CLI configuration for a new run where the plugin is active (run.plugins = Set of active names). The core merges every plugin's into ONE --settings (objects merged,
+//                             arrays concatenated), ONE --mcp-config and the one --append-system-prompt (after the bridge's own prompt).
+//   onRun(run)                a run was created or adopted after a restart
+//   onLine(run, line)         each parsed stream-json line of the CLI (after the core has tracked the session id)
+//   filterEvent(run, event)   may change an event in place before it is buffered or sent (e.g. redaction)
+//   filterPage(sessionId, body) -> body   may rewrite a transcript page before it leaves the device
+//   versionTag(sessionId) -> string       appended to a session's cache version (change it when filterPage's output would change)
+//   displayInput(toolName, input) -> input   what the approval card shows for a tool call
+//   ops: { name: async (params, { signal }) -> { status, body } }   extra device ops (no core op can be overridden)
+//   start()                   background work (sockets, timers); called once, before live runs are adopted
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const NAMES = (process.env.CR_PLUGINS ?? 'secrets').split(',').map((s) => s.trim()).filter(Boolean);
+const factories = [];
+for (const n of NAMES) {
+  let spec;
+  if (path.isAbsolute(n)) spec = pathToFileURL(n).href;
+  else if (/^[a-z][a-z0-9-]*$/.test(n) && n !== 'index') spec = `./${n}.mjs`;
+  else throw new Error(`CR_PLUGINS: "${n}" is neither a plugin name nor an absolute path`);
+  const f = (await import(spec)).default;
+  if (typeof f !== 'function') throw new Error(`CR_PLUGINS: ${n} has no default-exported factory`);
+  factories.push(f);
+}
+export const pluginFactories = factories;
+
+// Deep merge for CLI settings contributed by several plugins: objects merge, arrays concatenate, anything else: last wins.
+export function mergeSettings(a, b) {
+  if (Array.isArray(a) && Array.isArray(b)) return [...a, ...b];
+  if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
+    const out = { ...a }; for (const [k, v] of Object.entries(b)) out[k] = Object.hasOwn(out, k) ? mergeSettings(out[k], v) : v; return out;
+  }
+  return b === undefined ? a : b;
+}

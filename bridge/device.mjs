@@ -1,23 +1,23 @@
 // Device core of the Claude Remote bridge: everything that has to live next to the `claude` CLI on one computer.
-//   - chat runs (detached runner processes + their in-memory view), permission / question / secret prompts
+//   - chat runs (detached runner processes + their in-memory view), permission / question prompts
 //   - transcript reading, session list, slash commands, /btw
-//   - the secrets vault + its control socket
 //   - attachment resolution and file serving (HMAC-signed links)
+//   - plugins (plugins/index.mjs): optional features hooked into the above, e.g. secrets (plugins/secrets.mjs)
 // It knows nothing about HTTP requests, bearer tokens, the PWA or Tailscale: that is the coordinator (coordinator.mjs).
 // The two meet at one interface, returned by createDevice():
 //   call(op, params, { signal }) -> Promise<{ status, body }>            request/response ops (JSON in, JSON out)
 //   stream(op, params, sink)     -> Promise<{ status, body } | { close }>  event streams (chat, events); `sink` = { open, write, end }
 //   file(params)                 -> { status, headers?, body?, stream? }     signed-link file serving (Range aware)
-//   start()                      -> begin background work (control socket, adopt live runs)
+//   start()                      -> begin background work (plugins, adopt live runs)
 // Everything crossing it is plain JSON (plus one Readable for file bytes), so a transport other than a direct function call
-// can be put between the two later. This module owns process-wide state (runs dir, control socket, vault): one device per process.
+// can be put between the two later. This module owns process-wide state (runs dir, plugins' sockets and vaults): one device per process.
 import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn, execFile } from 'node:child_process';
-import { Vault, sweepTmp, makeScrubber, scrubDeep, redactString, validateName, validateValue, checkTool, buildPrep, wrapCommand, stripWrap, Nonces, SECRET_PROMPT, AUTO_MODE } from './secrets.mjs';
+import { spawn } from 'node:child_process';
+import { pluginFactories, mergeSettings } from './plugins/index.mjs';
 
 const CLAUDE = process.env.CLAUDE_BIN || '/opt/homebrew/bin/claude';
 const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
@@ -77,7 +77,7 @@ function parseFile(file, { sub = false, parent = null } = {}) {
     } else if (e.type === 'assistant' && Array.isArray(m.content)) {
       for (const b of m.content) {
         if (b.type === 'text' && b.text && !sub) out.push({ role: 'assistant', text: b.text });
-        else if (b.type === 'tool_use') out.push(tag({ role: 'tool_use', id: b.id, name: b.name, input: summarizeInput(b.input) }));
+        else if (b.type === 'tool_use') out.push(tag({ role: 'tool_use', id: b.id, name: b.name, input: summarizeInput(b.input, b.name) }));
       }
     }
   }
@@ -119,8 +119,11 @@ function transcriptItems(file) {
   itemCache.set(file, { key, val }); if (itemCache.size > 8) itemCache.delete(itemCache.keys().next().value);
   return val;
 }
-function summarizeInput(i = {}) {
-  return stripWrap(i.command) || i.file_path || i.pattern || i.url || i.description || i.prompt || JSON.stringify(i).slice(0, 200);
+// What a client is shown for a tool call's input (plugins may rewrite it, e.g. hide an injected command prefix).
+function shownInput(tool, input) { for (const p of plugins) if (p.displayInput) input = p.displayInput(tool, input); return input; }
+function summarizeInput(i = {}, tool) {
+  i = shownInput(tool, i);
+  return i.command || i.file_path || i.pattern || i.url || i.description || i.prompt || JSON.stringify(i).slice(0, 200);
 }
 
 // What the session list shows for a transcript: its working directory and a title, found the way Claude Code finds them (cheap slices, never a
@@ -225,7 +228,7 @@ function listSessions() {
 }
 
 // ---- versions and status of ALL sessions: stat only, never parses a transcript. A coordinator that caches this device's history keys on
-// `version`: it changes whenever anything a client could see in the session changes (the transcript, its subagent files, or its secrets).
+// `version`: it changes whenever anything a client could see in the session changes (the transcript, its subagent files, or a plugin's versionTag).
 function sessionVersion(file, id) {
   const st = fs.statSync(file); let v = `${st.size}.${Math.floor(st.mtimeMs)}`;
   try {
@@ -236,7 +239,7 @@ function sessionVersion(file, id) {
     }
     if (n) v += `+${n}.${size}.${Math.floor(mt)}`;
   } catch {}
-  if (vault.has(id)) v += `~${vault.rev}`; // masked text depends on the session's secrets
+  for (const p of plugins) v += p.versionTag?.(id) || ''; // (e.g. masked text depends on the session's secrets)
   return v;
 }
 function statusSnapshot() {
@@ -285,8 +288,7 @@ const runs = new Map(); // chatId -> run
 
 
 function emit(run, o) {
-  const pats = scrubFor(vaultKey(run)); // defence in depth: secret values never reach clients, even if something upstream leaked one
-  if (pats.length) for (const k of ['text', 'input', 'detail']) if (typeof o[k] === 'string') o[k] = redactString(o[k], pats);
+  for (const p of plugins) p.filterEvent?.(run, o); // (e.g. redaction) before the event is buffered or sent
   o.seq = ++run.seq; run.events.push(o);
   if (run.events.length > 20000) run.events.shift();
   for (const s of run.subs) s.write(o);
@@ -298,7 +300,7 @@ function subscribe(run, sink, after = 0) {
   sink.open();
   for (const e of run.events) {
     if (e.seq <= after) continue;
-    if ((e.kind === 'permission' || e.kind === 'question' || e.kind === 'secret') && !run.pending.has(e.requestId)) continue; // already answered
+    if (promptKinds.has(e.kind) && !run.pending.has(e.requestId)) continue; // already answered
     sink.write(e);
   }
   // pending approvals are always (re)delivered; clients dedupe by requestId
@@ -331,40 +333,27 @@ Rules: the path must be absolute (or start with ~/) and the file must already ex
 const RUNS_DIR = process.env.RUNS_DIR || path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'runs');
 const RUNNER = path.join(path.dirname(new URL(import.meta.url).pathname), 'runner.mjs');
 
-// ---- secrets: vault + control socket used by the MCP server / hooks / shell prefix (cr-secret.mjs). See secrets.mjs.
+// ---- plugins (see plugins/index.mjs). Created in createDevice(); `promptKinds` = event kinds a replay skips once answered.
 const BRIDGE_DIR = path.dirname(new URL(import.meta.url).pathname);
-const SHIM = path.join(BRIDGE_DIR, 'cr-secret.mjs');
-const CTL_SOCK = path.join(RUNS_DIR, 'ctl.sock');
-const vault = new Vault(), scrubFor = makeScrubber(vault), nonces = new Nonces();
-const vaultKey = (run) => run.vaultKey || run.sessionId || run.id;
-const markActive = (run) => { try { fs.writeFileSync(path.join(run.dir, 'secrets-active'), '1'); } catch {} };
-const secretSettings = (id) => {
-  const hook = (m) => ({ type: 'command', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(SHIM)} ${m} ${JSON.stringify(CTL_SOCK)} ${id}`, timeout: 120 });
-  return {
-    hooks: { PreToolUse: [{ hooks: [hook('hook-pre')] }], PostToolUse: [{ hooks: [hook('hook-post')] }] },
-    permissions: { allow: ['mcp__crsecrets__request_secret', 'mcp__crsecrets__list_secrets'], deny: ['Read(~/.claude-remote/**)', 'Edit(~/.claude-remote/**)', 'Read(~/Library/Keychains/**)'] },
-    autoMode: autoMode(),
-  };
-};
-// `soft_deny` REPLACES the classifier's defaults when set (environment appends), so send defaults + ours, read from the CLI itself
-// (which also reflects the user's own autoMode customisations). If that fails, send only the additive `environment` note.
-let autoRules = { environment: AUTO_MODE.environment };
-function refreshAutoMode() {
-  execFile(CLAUDE, ['auto-mode', 'config'], { timeout: 20000 }, (err, out) => {
-    try { const soft = JSON.parse(out).soft_deny; if (Array.isArray(soft) && soft.length) autoRules = { environment: AUTO_MODE.environment, soft_deny: [...soft, ...AUTO_MODE.soft_deny] }; } catch {}
-  });
-}
-const autoMode = () => autoRules;
-const secretMcp = (id) => ({ mcpServers: { crsecrets: { command: process.execPath, args: [SHIM, 'mcp', CTL_SOCK, id] } } });
+let plugins = [], pluginOps = new Map();
+const promptKinds = new Set(['permission', 'question']);
+const eachPlugin = (hook, ...a) => { for (const p of plugins) p[hook]?.(...a); };
 
 // A run = a detached runner process (owns the `claude` child + a log of all its I/O) + this in-memory view of it.
 // The view is rebuilt by replaying the log, which is what lets the bridge restart without losing live sessions.
-function makeRun({ id, cwd, caps, startedAt, sock, dir, sessionId }) {
-  const run = { id, sessionId: sessionId || null, cwd, dir, sock, caps: new Set(caps || []), events: [], seq: 0, subs: new Set(), pending: new Map(),
-    done: false, startedAt, replaying: true, err: '', conn: null, queue: [], tools: new Map(), vaultKey: sessionId || null };
+// Which plugins are active for a run: a plugin with `clientUI: false` always; otherwise only when the client loaded the PWA extension of the
+// same name (`extensions` in the chat params), or announced one of the plugin's `legacyCaps` (clients from before the plugin API).
+function activePlugins(caps, extensions) {
+  const c = Array.isArray(caps) ? caps : [], x = Array.isArray(extensions) ? extensions : [];
+  return new Set(plugins.filter((p) => p.clientUI === false || x.includes(p.name) || (p.legacyCaps || []).some((k) => c.includes(k))).map((p) => p.name));
+}
+function makeRun({ id, cwd, caps, extensions, startedAt, sock, dir, sessionId }) {
+  const run = { id, sessionId: sessionId || null, cwd, dir, sock, caps: new Set(caps || []), plugins: activePlugins(caps, extensions), events: [], seq: 0, subs: new Set(), pending: new Map(),
+    done: false, startedAt, replaying: true, err: '', conn: null, queue: [] };
   run.write = (o) => { const l = JSON.stringify(o) + '\n'; if (run.conn && !run.conn.destroyed) run.conn.write(l); else run.queue.push(l); };
   runs.set(id, run);
   emit(run, { kind: 'started', requestId: id });
+  eachPlugin('onRun', run);
   return run;
 }
 const toChild = (run, obj) => { if (!run.replaying) run.write({ w: JSON.stringify(obj) }); }; // replayed lines were already sent the first time
@@ -406,7 +395,7 @@ function connectRun(run, tries = 0) {
   });
 }
 
-function startRun({ prompt, images, cwd, sessionId, model, permissionMode, effort, caps, id: wantId }) {
+function startRun({ prompt, images, cwd, sessionId, model, permissionMode, effort, caps, extensions, id: wantId }) {
   const cwdDir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
     '--permission-prompt-tool', 'stdio', '--permission-mode', MODES.includes(permissionMode) ? permissionMode : 'acceptEdits'];
@@ -414,21 +403,30 @@ function startRun({ prompt, images, cwd, sessionId, model, permissionMode, effor
   if (EFFORTS.includes(effort)) args.push('--effort', effort);
   if (sessionId && /^[0-9a-f-]{36}$/i.test(sessionId)) args.push('--resume', sessionId);
   const capList = Array.isArray(caps) ? caps : [];
+  const extList = (Array.isArray(extensions) ? extensions : []).filter((x) => typeof x === 'string').slice(0, 50), active = activePlugins(capList, extList);
   const id = /^[0-9a-f-]{36}$/i.test(wantId || '') ? wantId.toLowerCase() : crypto.randomUUID();
-  // clients that can show the secret dialog get the request_secret tool + hooks that inject/scrub secrets (other HTTP clients: none of this)
-  if (capList.includes('secret')) args.push('--settings', JSON.stringify(secretSettings(id)), '--mcp-config', JSON.stringify(secretMcp(id)));
-  args.push('--append-system-prompt', BRIDGE_PROMPT + (capList.includes('secret') ? SECRET_PROMPT : ''));
+  // active plugins may add CLI configuration (e.g. secrets: an MCP tool + hooks): merged into one of each flag
+  let settings = null, mcp = null, sysPrompt = BRIDGE_PROMPT;
+  for (const p of plugins) {
+    if (!active.has(p.name)) continue;
+    const c = p.runConfig?.({ id, caps: capList, sessionId: sessionId || null }); if (!c) continue;
+    if (c.settings) settings = settings ? mergeSettings(settings, c.settings) : c.settings;
+    if (c.mcpServers) mcp = { ...mcp, ...c.mcpServers };
+    if (c.systemPrompt) sysPrompt += c.systemPrompt;
+  }
+  if (settings) args.push('--settings', JSON.stringify(settings));
+  if (mcp) args.push('--mcp-config', JSON.stringify({ mcpServers: mcp }));
+  args.push('--append-system-prompt', sysPrompt);
 
   const dir = path.join(RUNS_DIR, id), sock = path.join(RUNS_DIR, id.slice(0, 8) + '.sock'); // short: unix socket paths max ~100 chars
   const startedAt = Date.now();
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ id, cmd: CLAUDE, args, cwd: cwdDir, sock, caps: capList, startedAt, sessionId: sessionId || null }));
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ id, cmd: CLAUDE, args, cwd: cwdDir, sock, caps: capList, extensions: extList, startedAt, sessionId: sessionId || null }));
   const out = fs.openSync(path.join(dir, 'runner.log'), 'a');
   spawn(process.execPath, [RUNNER, dir], { detached: true, stdio: ['ignore', out, out] }).unref();
 
-  const run = makeRun({ id, cwd: cwdDir, caps: capList, startedAt, sock, dir, sessionId });
+  const run = makeRun({ id, cwd: cwdDir, caps: capList, extensions: extList, startedAt, sock, dir, sessionId });
   run.fresh = true;
-  if (vault.has(vaultKey(run))) markActive(run);
   run.write({ w: JSON.stringify({ type: 'user', message: { role: 'user', content: userContent(prompt, images) } }) });
   connectRun(run);
   return run;
@@ -441,7 +439,7 @@ function adoptRuns() {
     const dir = path.join(RUNS_DIR, n); let m;
     try { m = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch { continue; }
     if (!m.id || runs.has(m.id)) continue;
-    const run = makeRun({ ...m, dir }); if (vault.has(vaultKey(run))) markActive(run);
+    const run = makeRun({ ...m, dir });
     connectRun(run);
     console.log(`Adopted run ${m.id} (${m.cwd})`);
   }
@@ -451,12 +449,8 @@ function handleLine(run, line) {
   let e; try { e = JSON.parse(line); } catch { return; }
   if (e.session_id && e.session_id !== run.sessionId) {
     run.sessionId = e.session_id; emit(run, { kind: 'session', sessionId: run.sessionId });
-    if (run.vaultKey && run.vaultKey !== e.session_id) vault.copy(run.vaultKey, e.session_id); // resumed under a new id: keep its secrets
-    run.vaultKey = e.session_id; if (vault.has(run.vaultKey)) markActive(run);
   }
-  if (e.type === 'assistant') for (const b of e.message?.content || []) if (b.type === 'tool_use') { // lets the secret service verify hook calls against real tool calls
-    run.tools.set(b.id, { name: b.name, command: b.input?.command }); if (run.tools.size > 3000) run.tools.delete(run.tools.keys().next().value);
-  }
+  eachPlugin('onLine', run, e);
   // Subagent (Agent tool) activity carries parent_tool_use_id: forward its steps tagged with `parent` so clients nest them
   // under the parent Agent card (same conversation), and ignore its streamed text/other chatter.
   const parent = e.parent_tool_use_id || undefined;
@@ -477,8 +471,8 @@ function handleLine(run, line) {
     }
   } else if (e.type === 'control_request' && e.request?.subtype === 'can_use_tool') {
     const r = e.request;
-    const shown = r.input?.command ? { ...r.input, command: stripWrap(r.input.command) } : r.input; // hide the injected secret prefix from the approval card
-    const ev = { kind: 'permission', requestId: e.request_id, tool: r.tool_name, input: summarizeInput(r.input),
+    const shown = shownInput(r.tool_name, r.input);
+    const ev = { kind: 'permission', requestId: e.request_id, tool: r.tool_name, input: summarizeInput(r.input, r.tool_name),
       detail: JSON.stringify(shown, null, 2).slice(0, 3000), description: r.description || null, canRemember: !!r.permission_suggestions?.length };
     emit(run, ev);
     run.pending.set(e.request_id, { input: r.input, suggestions: r.permission_suggestions, event: ev });
@@ -487,7 +481,7 @@ function handleLine(run, line) {
   } else if (e.type === 'stream_event' && e.event?.type === 'content_block_delta' && e.event.delta?.type === 'text_delta') emit(run, { kind: 'delta', text: e.event.delta.text });
   else if (e.type === 'assistant') for (const b of e.message?.content || []) {
     if (b.type === 'text' && e.message?.model === '<synthetic>' && b.text && !parent) emit(run, { kind: 'delta', text: stripAnsi(b.text) });
-    else if (b.type === 'tool_use') emit(run, { kind: 'tool_use', id: b.id, name: b.name, input: summarizeInput(b.input), parent });
+    else if (b.type === 'tool_use') emit(run, { kind: 'tool_use', id: b.id, name: b.name, input: summarizeInput(b.input, b.name), parent });
   } else if (e.type === 'user' && Array.isArray(e.message?.content)) for (const b of e.message.content) {
     if (b.type === 'tool_result') emit(run, { kind: 'tool_result', id: b.tool_use_id, text: textOf(b.content).slice(0, 4000), isError: !!b.is_error, parent });
   } else if (e.type === 'result') { emit(run, { kind: 'done', isError: !!e.is_error, text: e.result, cost: e.total_cost_usd }); if (!run.replaying) run.write({ end: 1 }); }
@@ -496,80 +490,13 @@ function handleLine(run, line) {
 
 function answerPermission({ chatId, requestId, allow, remember }) {
   const run = runs.get(chatId); const p = run?.pending.get(requestId);
-  if (!p || p.type || run.done) return false; // (typed pending entries are questions / secret requests)
+  if (!p || p.type || run.done) return false; // (typed pending entries are questions / plugin prompts)
   run.pending.delete(requestId);
   const response = allow
     ? { behavior: 'allow', updatedInput: p.input, ...(remember && p.suggestions ? { updatedPermissions: p.suggestions } : {}) }
     : { behavior: 'deny', message: 'The user denied this action from the mobile app.' };
   run.write({ w: JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } }) });
   return true;
-}
-
-function answerSecret({ chatId, requestId, value, persist, cancel }) {
-  const run = runs.get(chatId); const p = run?.pending.get(requestId);
-  if (!p || p.type !== 'secret' || run.done) return false;
-  if (!cancel) { const bad = validateValue(value); if (bad) return false; } // leave it pending so the dialog can retry
-  run.pending.delete(requestId);
-  if (cancel) p.reply({ status: 'declined' });
-  else { vault.set(vaultKey(run), p.name, { value, desc: p.desc, persist: persist !== false }); markActive(run); p.reply({ status: 'saved' }); }
-  emit(run, { kind: 'permission_cancelled', requestId }); // dismiss the dialog on any other attached client
-  return true;
-}
-
-// Control socket for cr-secret.mjs (MCP server, hooks, and the `prep` call inside injected Bash prefixes). Values only ever leave
-// here via `prep`, which needs a single-use nonce that was minted for a Bash call the bridge saw in the model's own output.
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function ctlHandle(m, reply, conn) {
-  if (m.op === 'prep') {
-    const info = nonces.redeem(String(m.nonce || '')); if (!info) return reply({});
-    return reply({ code: buildPrep(vault.entries(info.key), { node: process.execPath, shim: SHIM, background: info.background }) });
-  }
-  const run = runs.get(String(m.run)); if (!run || run.done) return reply({ status: 'error', error: 'run not active' });
-  const key = vaultKey(run), ents = vault.entries(key);
-  if (m.op === 'list') return reply({ secrets: ents.map((e) => ({ name: e.name, desc: e.desc })) });
-  if (m.op === 'post') { // scrub any tool's result before the model sees it
-    if (!ents.length) return reply({ changed: false });
-    const { value, changed } = scrubDeep(m.response, scrubFor(key)); return reply({ changed, response: value });
-  }
-  if (m.op === 'pre') {
-    if (!ents.length) return reply({});
-    const reason = checkTool(String(m.toolName), m.toolInput, ents.map((e) => e.name));
-    if (reason) { console.log(`secrets: blocked ${m.toolName} call in run ${run.id.slice(0, 8)}: ${reason}`); return reply({ deny: `Blocked by Claude Remote: ${reason} Secrets stay out of your view by design; use "$NAME" inside the command that needs it, and do not look for workarounds.` }); }
-    const cmd = m.toolInput?.command; if (m.toolName !== 'Bash' || typeof cmd !== 'string') return reply({});
-    let t; for (let i = 0; i < 200 && !(t = run.tools.get(m.toolUseId)); i++) await sleep(25); // the hook can fire before the stream line is parsed
-    if (!t || t.name !== 'Bash' || t.command !== cmd || t.injected) return reply({ deny: 'Claude Remote could not verify this Bash call, so secrets were not injected. Retry the command.' });
-    t.injected = true;
-    const nonce = nonces.mint({ key, background: !!m.toolInput.run_in_background });
-    return reply({ command: wrapCommand(cmd, { node: process.execPath, shim: SHIM, ctl: CTL_SOCK, nonce }) });
-  }
-  if (m.op === 'request') {
-    if (!run.caps.has('secret')) return reply({ status: 'error', error: 'This client cannot show the secret dialog. Ask the user to put the value in their environment instead.' });
-    const bad = validateName(m.name); if (bad) return reply({ status: 'error', error: bad });
-    if (vault.hasName(key, m.name) && !m.replace) return reply({ status: 'exists' });
-    const rid = String(m.rid || crypto.randomUUID()), old = run.pending.get(rid);
-    if (old) { old.reply = reply; old.conn = conn; }
-    else {
-      const ev = { kind: 'secret', requestId: rid, name: m.name, description: String(m.description || '').slice(0, 500), replace: !!m.replace };
-      emit(run, ev); run.pending.set(rid, { type: 'secret', name: m.name, desc: ev.description, event: ev, reply, conn });
-    }
-    conn.on('close', () => { const p = run.pending.get(rid); if (p && p.conn === conn) { run.pending.delete(rid); emit(run, { kind: 'permission_cancelled', requestId: rid }); } }); // agent gave up / was stopped
-    return;
-  }
-  reply({ error: 'unknown op' });
-}
-function startCtl() {
-  try { fs.unlinkSync(CTL_SOCK); } catch {}
-  net.createServer((conn) => {
-    let buf = ''; conn.on('error', () => {});
-    const reply = (o) => { if (!conn.destroyed) conn.write(JSON.stringify(o) + '\n'); };
-    conn.on('data', (d) => {
-      buf += d; if (buf.length > 64e6) return conn.destroy();
-      const i = buf.indexOf('\n'); if (i < 0) return;
-      let m; try { m = JSON.parse(buf.slice(0, i)); } catch { return conn.destroy(); }
-      buf = buf.slice(i + 1);
-      ctlHandle(m, reply, conn).catch((e) => { console.error('ctl error', e.message); reply({ error: 'internal error' }); });
-    });
-  }).listen(CTL_SOCK, () => { try { fs.chmodSync(CTL_SOCK, 0o600); } catch {} });
 }
 
 function answerQuestion({ chatId, requestId, answers, dismiss }) {
@@ -659,7 +586,7 @@ const err = (status, error, extra) => ({ status, body: { error, ...extra } });
 
 async function call(op, p = {}, { signal } = {}) {
   switch (op) {
-    case 'info': return ok({ name: os.hostname().replace(/\.local$/, ''), folders: folders(), version: 3, attachments: true, secrets: true });
+    case 'info': return ok(Object.assign({ name: os.hostname().replace(/\.local$/, ''), folders: folders(), version: 3, attachments: true }, ...plugins.map((x) => x.info?.() || {})));
     case 'sessions': {
       // mark sessions that currently have a live run (and whether it is blocked on an approval/question)
       const live = new Map(); for (const r of runs.values()) if (!r.done && r.sessionId) live.set(r.sessionId, r);
@@ -679,13 +606,13 @@ async function call(op, p = {}, { signal } = {}) {
     case 'session': { // params: { id, limit: string|null, before: string|null, withVersion?: true (adds `version`: the cache key of what is returned) }
       const f = findTranscript(p.id); if (!f) return err(404, 'not found');
       const version = p.withVersion ? sessionVersion(f, p.id) : undefined; // taken BEFORE reading: the content is at least this new
-      const pats = scrubFor(p.id); // (session secrets, if any, are masked in what is shown)
-      if (p.limit == null) return ok(scrubDeep(parseTranscript(f), pats).value); // legacy: whole transcript
+      const shown = (body) => plugins.reduce((b, x) => (x.filterPage ? x.filterPage(p.id, b) : b), body); // (e.g. session secrets masked)
+      if (p.limit == null) return ok(shown(parseTranscript(f))); // legacy: whole transcript
       // paged: the `limit` items ending just before index `before` (default: the end). Indexes count from the start, so they stay valid as the chat grows.
       const { cwd, title, items } = transcriptItems(f), total = items.length;
       const limit = Math.min(Math.max(Number(p.limit) || 60, 1), 500);
       const end = Math.min(Math.max(Number(p.before ?? total) || 0, 0), total), start = Math.max(0, end - limit);
-      return ok(scrubDeep({ cwd, title, total, start, items: items.slice(start, end), ...(version ? { version } : {}) }, pats).value);
+      return ok(shown({ cwd, title, total, start, items: items.slice(start, end), ...(version ? { version } : {}) }));
     }
     case 'runs': return ok([...runs.values()].filter((r) => !r.done).map((r) => ({ chatId: r.id, sessionId: r.sessionId, cwd: r.cwd, seq: r.seq, startedAt: r.startedAt })));
     case 'attachments': { // resolve marker paths -> signed URLs + metadata
@@ -693,9 +620,6 @@ async function call(op, p = {}, { signal } = {}) {
       return ok(items);
     }
     case 'permission': return ok({ ok: answerPermission(p) });
-    case 'secret': return ok({ ok: answerSecret(p) }); // params hold the value: never log them
-    case 'secrets': return ok(vault.entries(p.sessionId || '').map(({ name, desc, at, persist }) => ({ name, desc, at, persist })));
-    case 'secretsDelete': return ok({ ok: vault.delete(String(p.sessionId || ''), String(p.name || '')) });
     case 'answer': return ok({ ok: answerQuestion(p) });
     case 'btw':
       if (!p.question || typeof p.question !== 'string') return err(400, 'question required');
@@ -707,6 +631,7 @@ async function call(op, p = {}, { signal } = {}) {
     }
     case 'cancel': runs.get(p.requestId)?.write({ kill: 'SIGINT' }); return ok({ ok: true });
   }
+  const pop = pluginOps.get(op); if (pop) return pop(p, { signal });
   return err(404, 'not found');
 }
 
@@ -734,14 +659,23 @@ async function stream(op, p = {}, sink) {
 }
 
 function start() {
-  refreshAutoMode(); setInterval(refreshAutoMode, 10 * 60 * 1000).unref();
-  sweepTmp(); setInterval(sweepTmp, 10 * 60 * 1000).unref();
-  startCtl();
+  eachPlugin('start');
   adoptRuns();
 }
 
 export function createDevice({ fileKey } = {}) {
   if (!fileKey) throw new Error('createDevice: fileKey required');
   FILE_KEY = fileKey;
+  if (!plugins.length) { // (one device per process: plugins are created once)
+    const CORE_OPS = ['info', 'sessions', 'status', 'sessionMeta', 'session', 'runs', 'attachments', 'permission', 'answer', 'btw', 'commands', 'cancel'];
+    plugins = pluginFactories.map((f) => f({ runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR }));
+    for (const x of plugins) {
+      for (const k of x.promptKinds || []) promptKinds.add(k);
+      for (const [name, fn] of Object.entries(x.ops || {})) {
+        if (CORE_OPS.includes(name) || pluginOps.has(name)) throw new Error(`plugin ${x.name}: op "${name}" is already taken`);
+        pluginOps.set(name, fn);
+      }
+    }
+  }
   return { start, call, stream, file: serveFile };
 }
