@@ -335,6 +335,12 @@ function wireComposer(id, onSend) {
 const clientCmd = (t) => { const m = t.match(/^\/(\w[\w:-]*)\s*([\s\S]*)$/); const name = m?.[1].toLowerCase(); return m && kernel?.registry('commands').has(name) ? { name, arg: m[2].trim(), def: kernel.registry('commands').get(name) } : null; };
 function routeSend(t, onSend) {
   const hit = clientCmd(t);
+  const pm = !hit && t.match(/^\/(\w[\w:-]*)\s*([\s\S]*)$/);
+  if (pm && S.pluginCmds?.has(pm[1].toLowerCase()) && !S.images.length) { // a command a plugin on the computer runs itself (op `command`)
+    const c = S.chat, note = (x) => { if (c) { c.msgs.push({ r: 's', t: x }); renderChat(true); } else alert(x); };
+    return extCall('command', { name: pm[1].toLowerCase(), params: { arg: pm[2].trim(), sessionId: c?.sessionId || null, cwd: c?.cwd || S.folder } }, c ? c.dev : S.dev)
+      .then((r) => note(r.body?.text ?? r.body?.error ?? `/${pm[1]}: done`), (e) => note(e.message));
+  }
   if (!hit) return onSend(t);
   if (S.images.length) return alert('Images can only be attached to a regular message, not a /' + hit.name + ' command.');
   const c = S.chat, note = (x) => { if (c) { c.msgs.push({ r: 's', t: x }); renderChat(true); } else alert(x); };
@@ -350,7 +356,7 @@ async function btw(c, question) {
 }
 async function loadCommands() {
   const dev = S.chat ? S.chat.dev : S.dev, key = (dev || '') + '\0' + (S.chat?.cwd || S.folder) + '\0' + curH().id; if (S.cmdsFor === key) return false; S.cmdsFor = key;
-  try { S.cmds = await api('/api/commands?cwd=' + encodeURIComponent(S.chat?.cwd || S.folder || '') + (curH().id !== 'claude' ? '&harness=' + encodeURIComponent(curH().id) : ''), undefined, dev); kernel?.inject('deviceCommands')?.set(S.cmds || []); return true; } catch { S.cmdsFor = null; return false; }
+  try { S.cmds = await api('/api/commands?cwd=' + encodeURIComponent(S.chat?.cwd || S.folder || '') + (curH().id !== 'claude' ? '&harness=' + encodeURIComponent(curH().id) : '') + '&detail=1', undefined, dev); if (!Array.isArray(S.cmds)) { S.pluginCmds = new Set(S.cmds?.plugin || []); S.cmds = S.cmds?.names || []; } else S.pluginCmds = new Set(); /* (an older computer answers a plain list) */ kernel?.inject('deviceCommands')?.set(S.cmds || []); return true; } catch { S.cmdsFor = null; return false; }
 }
 const unified = () => !S.noAll && Array.isArray(S.all);
 const sessLabel = () => {
@@ -483,12 +489,19 @@ function toolHTML(m, open) {
   const cnt = m.kids?.length ? `<span class="cnt">${m.kids.length} step${m.kids.length > 1 ? 's' : ''}</span>` : '';
   return `<details class="tool ${m.err ? 'err' : ''}" data-id="${esc(m.id)}" ${open ? 'open' : ''}><summary><span class="st">${m.res == null ? '…' : m.err ? '✕' : '✓'}</span><span class="nm">${esc(m.name)}</span><span class="arg">${esc(m.t)}</span>${cnt}</summary><pre>${esc(m.t)}</pre>${kids}${m.res != null ? `<pre class="res">${esc(m.res)}</pre>` : ''}</details>`;
 }
+// Plugins can draw a message themselves: ctx.add('renderers', 'tool:<ToolName>' | 'msg:<u|a|c|s|b>', (m, { esc, md, open, chat }) => html string | undefined).
+// Returning undefined (or throwing) falls back to the built-in rendering. The string is inserted as HTML: escape everything with esc().
+function customHTML(m, c) {
+  const reg = kernel?.registry('renderers'); if (!reg?.size) return undefined;
+  const fn = reg.get(m.r === 't' ? `tool:${m.name}` : `msg:${m.r}`); if (!fn) return undefined;
+  try { const h = fn(m, { esc, md, open: c.open.has(m.id), chat: c }); return typeof h === 'string' ? h : undefined; } catch (e) { console.error('renderer failed', e); return undefined; }
+}
 function msgsHTML() {
   const c = S.chat; c.open ||= new Set();
-  const msgs = c.msgs.map((m) => m.r === 'u' ? `<div class="u">${m.imgs?.length ? `<div class="uimgs">${m.imgs.map((u) => `<img src="${u}" alt="">`).join('')}</div>` : m.nimg ? `<div class="note">🖼 ${m.nimg} image${m.nimg > 1 ? 's' : ''}</div>` : ''}${esc(m.t)}</div>` : m.r === 'a' ? `<div class="a">${md(m.t)}</div>`
+  const msgs = c.msgs.map((m) => customHTML(m, c) ?? (m.r === 'u' ? `<div class="u">${m.imgs?.length ? `<div class="uimgs">${m.imgs.map((u) => `<img src="${u}" alt="">`).join('')}</div>` : m.nimg ? `<div class="note">🖼 ${m.nimg} image${m.nimg > 1 ? 's' : ''}</div>` : ''}${esc(m.t)}</div>` : m.r === 'a' ? `<div class="a">${md(m.t)}</div>`
     : m.r === 'c' ? `<div class="divider"><span>${esc(m.t)}</span></div>` : m.r === 's' ? `<div class="note">${esc(m.t)}</div>`
     : m.r === 'b' ? `<div class="btw"><div class="bq"><b>/btw</b> ${esc(m.q)}<button class="bx" data-x="${c.msgs.indexOf(m)}" aria-label="Dismiss">✕</button></div>${m.loading ? '<div class="spin">●●●</div>' : `<div class="${m.err ? 'err-t' : 'a'}">${md(m.a || '')}</div>`}</div>`
-    : toolHTML(m, c.open.has(m.id))).join('');
+    : toolHTML(m, c.open.has(m.id)))).join('');
   const qs = (c.questions || []).map(questionHTML).join('');
   const perms = c.pending.map((p) => `<div class="perm" data-rid="${esc(p.requestId)}"><h3>Allow ${esc(p.tool)}?</h3>${p.description ? `<div style="color:var(--sec);margin-bottom:6px">${esc(p.description)}</div>` : ''}<code>${esc(p.detail)}</code>
     <div class="acts"><button class="allow" data-a="1">Allow</button>${p.canRemember ? '<button data-a="1" data-r="1">Always allow</button>' : ''}<button class="deny" data-a="0">Deny</button></div></div>`).join('');

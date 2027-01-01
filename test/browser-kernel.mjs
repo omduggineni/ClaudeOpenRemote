@@ -29,12 +29,12 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
   assert.equal(await page.evaluate(() => localStorage.bootTries), undefined); ok('the boot counter is cleared once the first screen is up');
 
   // 2. a plugin added at run time: a client command + it shows in the slash bar and runs
-  await page.evaluate(() => { window.__p = window.pinwheel.plugin((ctx) => { ctx.add('commands', 'hello', { description: 'say hi', run: (arg, { note }) => note('hi ' + arg) }); }); });
-  await page.fill('textarea', '/hel'); await page.waitForTimeout(200); assert.deepEqual(await bar(page), ['/hello']); ok('a command added at run time appears in the slash bar');
-  await page.fill('textarea', '/hello om'); await page.click('#send'); await page.waitForFunction(() => document.querySelector('.msgs')?.innerText.includes('hi om')); ok('and runs in the client (no round trip to the agent)');
+  await page.evaluate(() => { window.__p = window.pinwheel.plugin((ctx) => { ctx.add('commands', 'greet', { description: 'say hi', run: (arg, { note }) => note('hi ' + arg) }); }); });
+  await page.fill('textarea', '/gre'); await page.waitForTimeout(200); assert.deepEqual(await bar(page), ['/greet']); ok('a command added at run time appears in the slash bar');
+  await page.fill('textarea', '/greet om'); await page.click('#send'); await page.waitForFunction(() => document.querySelector('.msgs')?.innerText.includes('hi om')); ok('and runs in the client (no round trip to the agent)');
   // 3. disposing it removes it
-  await page.evaluate(() => window.__p.dispose()); await page.fill('textarea', '/hel'); await page.waitForTimeout(200);
-  assert.ok(!(await bar(page)).includes('/hello')); ok('disposing the plugin removes the command again');
+  await page.evaluate(() => window.__p.dispose()); await page.fill('textarea', '/gre'); await page.waitForTimeout(200);
+  assert.ok(!(await bar(page)).includes('/greet')); ok('disposing the plugin removes the command again');
 
   // 4. switching a UI plugin off live: the 🧩 button goes away, the slash bar keeps working
   assert.ok(await page.$('#exts')); await page.evaluate(() => window.pinwheel.inject('pluginHandles').get('extensions-menu').dispose());
@@ -87,7 +87,23 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
   assert.equal((await (await b.page.request.get(base + '/api/runs', { headers: { authorization: 'Bearer test' } })).json()).length, 0, 'the run finished after the approval');
   assert.deepEqual(b.errors, []); ok('a new browser opening the notification link: the waiting approval and the 🧩 button are there, approving finishes the run'); await b.ctx.close(); }
 
-// 11. the service worker's offline list only names files that exist, and covers every module the boot needs
+// 11. renderers: a plugin draws a tool card itself; a throwing renderer falls back to the built-in card; disposing restores it
+{ const { page, ctx } = await open(); await page.waitForSelector('.sess');
+  await page.evaluate(() => { window.__r = window.pinwheel.plugin((c) => { let n = 0; c.add('renderers', 'tool:Bash', (m, { esc }) => { if (++n % 2 === 0) throw new Error('renderer boom'); return `<div class="xr">custom ${esc(m.name)}</div>`; }); }); });
+  await page.click('.sess:has-text("hello there")'); await page.waitForSelector('.msgs .xr'); await page.waitForTimeout(300);
+  const names = () => page.$$eval('.msgs details.tool .nm', (e) => e.map((x) => x.textContent));
+  assert.ok((await page.$$('.msgs .xr')).length > 5, 'custom cards'); assert.ok((await names()).includes('Bash'), 'the calls where the renderer threw fell back to the built-in card');
+  await page.evaluate(() => window.__r.dispose()); await page.click('#back'); await page.waitForSelector('.sess'); await page.click('.sess:has-text("hello there")'); await page.waitForSelector('.msgs details.tool'); await page.waitForTimeout(300);
+  assert.ok(!(await page.$('.msgs .xr'))); assert.ok((await names()).includes('Bash')); ok('renderers: plugins draw tool cards, a throwing one falls back, disposing restores the built-in'); await ctx.close(); }
+
+// 12. a command a plugin on the computer runs (test/plugins/hello-cmd.mjs, loaded by browser-server.mjs): listed in the slash bar, run through op `command`, not sent to the agent
+{ const { page, ctx } = await open(); await home(page);
+  await page.fill('textarea', '/hel'); await page.waitForFunction(() => [...document.querySelectorAll('#slashbar button')].some((b) => b.textContent === '/hello'));
+  await page.fill('textarea', '/hello om'); await page.click('#send'); await page.waitForFunction(() => document.querySelector('.msgs')?.innerText.includes('hello om from the computer'), null, { timeout: 10000 });
+  const runs = await (await page.request.get(base + '/api/runs', { headers: { authorization: 'Bearer test' } })).json(); assert.equal(runs.length, 0, 'no agent run was started');
+  ok('a device plugin command runs on the computer through op `command` and its answer shows in the chat'); await ctx.close(); }
+
+// 13. the service worker's offline list only names files that exist, and covers every module the boot needs
 { const sw = fs.readFileSync(path.join(WEB, 'sw.js'), 'utf8'), list = JSON.parse(sw.match(/const SHELL = (\[[^\]]*\])/)[1].replace(/'/g, '"'));
   for (const f of list) if (f !== '/') assert.ok(fs.existsSync(path.join(WEB, f)), `sw.js lists ${f} but it does not exist`);
   const need = ['/boot.mjs', '/kernel.mjs', '/app.js', '/rpc.mjs', '/plugins/index.mjs', ...fs.readdirSync(path.join(WEB, 'plugins')).map((f) => '/plugins/' + f), ...fs.readdirSync(path.join(WEB, 'vendor')).filter((f) => f.endsWith('.js')).map((f) => '/vendor/' + f), ...fs.readdirSync(path.join(WEB, 'ext')).map((f) => '/ext/' + f)];

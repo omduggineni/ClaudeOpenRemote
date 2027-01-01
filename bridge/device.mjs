@@ -694,7 +694,9 @@ const CORE_OPS = {
     const mine = [...commandsCache.entries()].filter(([k]) => h === 'claude' ? !k.includes('\0') : k.startsWith(h + '\0')).map(([, v]) => v);
     const names = new Set([...(h === 'claude' ? CLIENT_COMMANDS : ['compact', 'clear', 'model']), ...(commandsCache.get(cmdKey(h, cwd)) || mine[0] || [])]);
     for (const k of kernel.registry('commands').keys()) names.add(k); // (plugins add commands: ctx.add('commands', name, { run(params, { signal }) }))
-    return ok([...names].filter((n) => !n.startsWith('__')).sort());
+    const list = [...names].filter((n) => !n.startsWith('__')).sort();
+    // `detail`: which of them a plugin runs itself (op `command`); without it the reply is the plain list, as it always was
+    return ok(p.detail ? { names: list, plugin: kernel.registry('commands').entries().filter(([, c]) => typeof c?.run === 'function').map(([k]) => k) } : list);
   },
   async command(p = {}, { signal } = {}) { // run a command a plugin registered in the `commands` registry (ordinary slash commands are prompts to the agent)
     const c = typeof p.name === 'string' ? kernel.registry('commands').get(p.name) : null;

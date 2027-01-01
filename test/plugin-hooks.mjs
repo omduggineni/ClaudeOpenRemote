@@ -121,6 +121,9 @@ test('plugin commands are listed by `commands` and run by `command`; a command w
   const list = (await ws.remote.call('commands', { cwd: fx.files })).body;
   assert.ok(list.includes('hello') && list.includes('nohandler') && list.includes('compact'), 'plugin commands join the agent\'s');
   assert.deepEqual((await ws.remote.call('command', { name: 'hello', params: { who: 'om' } })).body, { hi: 'om' });
+  assert.ok(Array.isArray(list), 'without `detail` the reply is the plain list, as it always was');
+  const d = (await ws.remote.call('commands', { cwd: fx.files, detail: true })).body;
+  assert.ok(d.names.includes('hello') && d.names.includes('compact')); assert.deepEqual(d.plugin, ['hello'], 'only commands with run() are runnable through `command`');
   assert.equal((await ws.remote.call('command', { name: 'nohandler' })).status, 404);
   assert.equal((await ws.remote.call('command', { name: 'constructor' })).status, 404);
   ws.close();

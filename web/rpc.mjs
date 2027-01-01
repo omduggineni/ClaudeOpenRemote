@@ -58,7 +58,7 @@ export function route(method, pathname, q) {
     if (ops[pathname]) return call(ops[pathname], {}, true);
   }
   if (get && pathname === '/api/secrets') return call('secrets', { sessionId: G('sessionId') });
-  if (get && pathname === '/api/commands') return call('commands', { cwd: G('cwd'), harness: G('harness') });
+  if (get && pathname === '/api/commands') return call('commands', { cwd: G('cwd'), harness: G('harness'), ...(G('detail') ? { detail: true } : {}) });
   return null;
 }
 
