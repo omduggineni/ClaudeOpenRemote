@@ -12,7 +12,7 @@ fs.writeFileSync(path.join(proj, '5b5b5b5b-0000-4000-8000-0000000000bb.jsonl'), 
 const devfile = path.join(WORK, 'devices-browser.json');
 fs.writeFileSync(devfile, JSON.stringify({ alpha: { token: TOK.alpha, name: 'Alpha Mac' }, beta: { token: TOK.beta, name: 'Beta Linux' } }));
 const run = (script, env, name) => { const log = fs.openSync(path.join(WORK, `bm-${name}.log`), 'a'); const c = spawn(process.execPath, [path.join(BRIDGE, script)], { cwd: BRIDGE, env: { ...process.env, ...env }, stdio: ['ignore', log, log] }); console.log(name, 'pid', c.pid); return c; };
-run('coordinator-main.mjs', { BIND_HOST: '127.0.0.1', PORT: String(PORT), BRIDGE_TOKEN: 'test', SERVE_LOOPBACK: '1', CR_TLS_CERT: CERT, CR_TLS_KEY: KEY, CR_DEVICES_FILE: devfile }, 'coord');
+run('coordinator-main.mjs', { BIND_HOST: '127.0.0.1', PORT: String(PORT), BRIDGE_TOKEN: 'test', SERVE_LOOPBACK: '1', CR_TLS_CERT: CERT, CR_TLS_KEY: KEY, CR_DEVICES_FILE: devfile, CR_DATA_DIR: path.join(WORK, 'bm-data') }, 'coord');
 await sleep(800);
 for (const [id, home] of [['alpha', fx.home], ['beta', betaHome]]) {
   const runs = path.join(WORK, 'runs-bm-' + id), cr = path.join(WORK, 'cr-bm-' + id); fs.mkdirSync(runs, { recursive: true }); fs.mkdirSync(cr, { recursive: true });

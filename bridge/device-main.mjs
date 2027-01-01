@@ -60,3 +60,6 @@ if (TOKEN) {
   login();
 }
 console.log(`Claude Remote device (${NAME}) dialling ${URL_}`);
+// A device lives until it is stopped. The link's reconnect timers are unref'd (web/rpc.mjs is shared with the PWA), so without this the
+// process would exit as soon as the coordinator went away, unless something else (a plugin's socket) happened to hold the event loop.
+setInterval(() => {}, 1 << 30);

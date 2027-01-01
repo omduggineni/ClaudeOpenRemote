@@ -3,8 +3,9 @@
 // notifications and opens the chat when one is tapped. While the app is visible it tells the computers which chat is on screen
 // (pushPresence), so that chat is not notified. Listed in web/ext/index.mjs; see app.js ("extensions") for the host API.
 //
-// A browser has one subscription, bound to one VAPID key: only computers that share the key (push-vapid.json) can use it. The dialog
-// says which computers do.
+// A browser has one subscription, bound to one VAPID key. Behind a coordinator every computer gets the coordinator's key when it connects,
+// so one subscription serves them all; whenever the app opens (and every few minutes while it is visible) it registers the subscription
+// with any computer that has the same key but does not know it yet (e.g. a computer added later). The dialog shows what each one does.
 const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 const supported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
@@ -36,6 +37,29 @@ export default function pushExtension({ call, esc, state }) {
   document.addEventListener('visibilitychange', () => presence(true));
   addEventListener('pagehide', () => presence(true, true));
 
+  // ---- keep every computer registered (no user gesture needed: the subscription already exists and permission is granted)
+  const label = () => `${/iPhone|iPad/.test(navigator.userAgent) ? 'iOS' : /Android/.test(navigator.userAgent) ? 'Android' : 'Browser'} ${new Date().toISOString().slice(0, 10)}`;
+  let syncing = false, syncedAt = 0;
+  async function sync() {
+    if (syncing || !supported() || Notification.permission !== 'granted') return;
+    syncing = true;
+    try {
+      const s = await subscription(); if (!s) return;
+      const mine = subKey(s), reg = new Set(regDevs()); endpoint = s.endpoint;
+      for (const x of devices()) {
+        if (!x.on) continue;
+        const st = await op('pushStatus', { endpoint: s.endpoint }, x.id);
+        if (st.error) continue;                                        // offline / no push plugin: leave its entry as it was
+        if (!st.key || (mine && st.key !== mine)) { reg.delete(x.id); continue; }
+        if (st.subscribed) { reg.add(x.id); continue; }
+        if ((await op('pushSubscribe', { subscription: s.toJSON(), key: st.key, dev: x.id, label: label() }, x.id)).ok) reg.add(x.id);
+      }
+      setRegDevs([...reg]); syncedAt = Date.now(); presence(true);
+    } catch {} finally { syncing = false; }
+  }
+  setTimeout(sync, 3000);                                              // (after the first refresh has loaded the computer list)
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - syncedAt > 5 * 60000) sync(); });
+
   // ---- the dialog
   async function show(c) {
     const d = document.createElement('div'); d.className = 'sdlg'; document.body.appendChild(d);
@@ -55,7 +79,7 @@ export default function pushExtension({ call, esc, state }) {
         if (st.error) what = /unknown op|not found/i.test(st.error) ? 'no push support (update it)' : esc(st.error);
         else if (!st.key) what = 'push is off on this computer';
         else if (st.subscribed && (!mine || st.key === mine)) what = '✓ notifies this phone';
-        else if (mine && st.key !== mine) what = 'uses a different key: copy push-vapid.json from the other computer to share one';
+        else if (mine && st.key !== mine) what = 'uses a different key (restart it so it gets the coordinator\'s key, then tap Turn on)';
         else what = 'not notifying';
         return `<div class="srow2"><div><b>${esc(r.name)}</b><small>${what}</small></div></div>`;
       };
@@ -82,11 +106,10 @@ export default function pushExtension({ call, esc, state }) {
     let s = await reg.pushManager.getSubscription();
     if (s && subKey(s) !== key) { await s.unsubscribe(); s = null; } // bound to another computer's key: start over with this one
     if (!s) s = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64u(key) });
-    const label = `${/iPhone|iPad/.test(navigator.userAgent) ? 'iOS' : /Android/.test(navigator.userAgent) ? 'Android' : 'Browser'} ${new Date().toISOString().slice(0, 10)}`;
     const done = [], fails = [];
     for (const r of rows) {
       if (r.st?.key !== key) continue;
-      const res = await op('pushSubscribe', { subscription: s.toJSON(), key, dev: r.id, label }, r.id);
+      const res = await op('pushSubscribe', { subscription: s.toJSON(), key, dev: r.id, label: label() }, r.id);
       (res.ok ? done : fails).push(res.ok ? r.id : `${r.name}: ${res.error}`);
     }
     setRegDevs(done); endpoint = s.endpoint; presence(true);

@@ -32,7 +32,7 @@ function spawnNode(script, env, name) {
   const log = fs.openSync(path.join(WORK, `md-${name}.log`), 'a');
   const c = spawn(process.execPath, [path.join(BRIDGE, script)], { cwd: BRIDGE, env: { ...process.env, ...env }, stdio: ['ignore', log, log] }); children.add(c); c.on('exit', () => children.delete(c)); return c;
 }
-const coordEnv = (extra = {}) => ({ BIND_HOST: '127.0.0.1', PORT: String(PORT), BRIDGE_TOKEN: 'test', SERVE_LOOPBACK: '1', CR_TLS_CERT: CERT, CR_TLS_KEY: KEY, CR_DEVICES_FILE: DEVFILE, ...extra });
+const coordEnv = (extra = {}) => ({ BIND_HOST: '127.0.0.1', PORT: String(PORT), BRIDGE_TOKEN: 'test', SERVE_LOOPBACK: '1', CR_TLS_CERT: CERT, CR_TLS_KEY: KEY, CR_DEVICES_FILE: DEVFILE, CR_DATA_DIR: path.join(WORK, 'md-data'), ...extra });
 let coord = null;
 const startCoord = async (extra) => { coord = spawnNode('coordinator-main.mjs', coordEnv(extra), 'coord'); for (let i = 0; i < 100; i++) { try { await fetch(BASE + '/', { method: 'POST' }); return; } catch { await sleep(100); } } throw new Error('coordinator did not start'); };
 const stopCoord = async () => { coord?.kill('SIGTERM'); await sleep(300); };

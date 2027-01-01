@@ -4,9 +4,12 @@
 // straight to the browser's push service (Apple / Google / Mozilla / Microsoft only), so it works the same standalone or behind a coordinator.
 //
 // Stored in ~/.claude-remote (CR_HOME), mode 0600:
-//   push-vapid.json   this computer's VAPID key pair (created on first start). A browser subscription is bound to ONE key, so computers that
-//                     should notify the same phone must share it: copy the file, or point CR_PUSH_VAPID_FILE at a shared copy.
-//   push-subs.json    subscriptions: { endpoint, keys: { p256dh, auth }, dev, label, at }
+//   push-vapid.json   the VAPID key pair (CR_PUSH_VAPID_FILE to put it elsewhere). A browser subscription is bound to ONE key, so every
+//                     computer that notifies the same phone must use the same one. Behind a coordinator that is automatic: the coordinator
+//                     owns the key and hands it over the device link when this computer connects (op `link.pushKey`, which users cannot
+//                     call); it is saved here so pushes still work while the coordinator is away. Standalone, the computer makes its own.
+//   push-subs.json    subscriptions: { endpoint, keys: { p256dh, auth }, key (the VAPID key it was made for), dev, label, at }.
+//                     When the key changes, subscriptions made for another key are dropped (the browser has to subscribe again).
 // CR_PUSH_SUBJECT: the VAPID `sub` claim the push services see (default a neutral placeholder; set a mailto: or https: URL of your own).
 //
 // Not notified: the chat the subscribing client has on screen (the PWA reports it with pushPresence while visible), replayed events of a
@@ -15,7 +18,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { generateVapidKeys, send, endpointAllowed, unb64u } from '../webpush.mjs';
+import { loadOrCreateVapid, saveVapid, validVapid, send, endpointAllowed, unb64u } from '../webpush.mjs';
 
 const DIR = path.join(process.env.CR_HOME || os.homedir(), '.claude-remote');
 const ok = (body) => ({ status: 200, body });
@@ -39,11 +42,19 @@ export default function createPushPlugin({ runs }) {
   const host = os.hostname().replace(/\.local$/, '');
 
   function loadKeys() {
-    const k = readJson(VAPID_FILE);
-    if (k && unb64u(k.publicKey).length === 65 && unb64u(k.privateKey).length === 32) return (keys = { publicKey: k.publicKey, privateKey: k.privateKey });
-    if (k) console.error(`push: ${VAPID_FILE} is not a VAPID key pair; notifications are off`);
-    else { keys = generateVapidKeys(); writeJson(VAPID_FILE, keys); console.log(`push: created a VAPID key pair in ${VAPID_FILE}`); }
-    return keys;
+    const k = loadOrCreateVapid(VAPID_FILE);
+    if (k.created) console.log(`push: created a VAPID key pair in ${VAPID_FILE}`);
+    keys = { publicKey: k.publicKey, privateKey: k.privateKey };
+  }
+  // The coordinator's key (sent when this computer connects to it): used from now on, and subscriptions made for another key are dropped.
+  function adoptKey(k) {
+    if (!validVapid(k)) return false;
+    if (keys?.publicKey === k.publicKey && keys?.privateKey === k.privateKey) return true;
+    keys = { publicKey: k.publicKey, privateKey: k.privateKey };
+    try { saveVapid(VAPID_FILE, keys); } catch (e) { console.error('push: could not save the coordinator\'s key:', e.message); }
+    const n = subs.length; subs = subs.filter((s) => s.key === keys.publicKey); if (subs.length !== n) saveSubs();
+    console.log(`push: using the coordinator's VAPID key${n !== subs.length ? ` (dropped ${n - subs.length} subscription(s) made for the old key)` : ''}`);
+    return true;
   }
   const saveSubs = () => { try { writeJson(SUBS_FILE, subs); } catch (e) { console.error('push: could not save subscriptions:', e.message); } };
   const find = (endpoint) => subs.find((s) => s.endpoint === endpoint);
@@ -93,7 +104,7 @@ export default function createPushPlugin({ runs }) {
         if (p.key !== keys.publicKey) return bad('the subscription was made for another VAPID key');
         if (!endpointAllowed(s.endpoint)) return bad('not a known push service');
         try { if (unb64u(k.p256dh).length !== 65 || unb64u(k.auth).length < 16) throw 0; } catch { return bad('bad subscription keys'); }
-        const entry = { endpoint: s.endpoint, keys: { p256dh: String(k.p256dh), auth: String(k.auth) }, dev: clip(p.dev, 100), label: clip(p.label, 100), at: Date.now() };
+        const entry = { endpoint: s.endpoint, keys: { p256dh: String(k.p256dh), auth: String(k.auth) }, key: keys.publicKey, dev: clip(p.dev, 100), label: clip(p.label, 100), at: Date.now() };
         subs = subs.filter((x) => x.endpoint !== s.endpoint); subs.push(entry);
         if (subs.length > MAX_SUBS) subs = subs.slice(-MAX_SUBS);
         saveSubs(); return ok({ ok: true });
@@ -104,6 +115,8 @@ export default function createPushPlugin({ runs }) {
         if (p.visible === false) presence.delete(e); else presence.set(e, { chatId: typeof p.chatId === 'string' ? p.chatId : null, until: Date.now() + PRESENCE_MS });
         return ok({ ok: true });
       },
+      // From the coordinator only (it refuses `link.*` ops from users): its VAPID key, so that all of an account's computers share one.
+      'link.pushKey': async (p) => (adoptKey(p || {}) ? ok({ ok: true }) : bad('not a VAPID key pair')),
       pushTest: async (p) => {
         const sub = find(String(p.endpoint || '')); if (!sub) return bad('not subscribed');
         const r = await deliver(sub, { title: `Test from ${host}`, body: 'Notifications from this computer work.', tag: 'test', chat: null }, 'normal');
@@ -111,8 +124,8 @@ export default function createPushPlugin({ runs }) {
       },
     },
     start() {
-      try { loadKeys(); } catch (e) { console.error('push: could not set up the VAPID key:', e.message); }
-      const s = readJson(SUBS_FILE); if (Array.isArray(s)) subs = s.filter((x) => x && endpointAllowed(x.endpoint) && x.keys);
+      try { loadKeys(); } catch (e) { console.error(`push: could not set up the VAPID key (${e.message}); notifications are off until a coordinator sends one`); }
+      const s = readJson(SUBS_FILE); if (Array.isArray(s)) subs = s.filter((x) => x && endpointAllowed(x.endpoint) && x.keys).map((x) => ({ key: keys?.publicKey, ...x })); // (entries from before `key` was stored: made for the key of that time)
     },
   };
 }

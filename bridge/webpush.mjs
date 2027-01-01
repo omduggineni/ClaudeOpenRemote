@@ -1,6 +1,8 @@
 // Web Push sender with node:crypto only (no npm dependency): VAPID (RFC 8292) + aes128gcm message encryption (RFC 8291 / RFC 8188).
 // Used by plugins/push.mjs. Pure functions except send(), which POSTs to the browser's push service.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export const b64u = (buf) => Buffer.from(buf).toString('base64url');
 export const unb64u = (s) => Buffer.from(String(s), 'base64url');
@@ -9,6 +11,18 @@ export const unb64u = (s) => Buffer.from(String(s), 'base64url');
 export function generateVapidKeys() {
   const e = crypto.createECDH('prime256v1'); e.generateKeys();
   return { publicKey: b64u(e.getPublicKey()), privateKey: b64u(e.getPrivateKey()) };
+}
+export const validVapid = (k) => { try { return unb64u(k.publicKey).length === 65 && unb64u(k.publicKey)[0] === 4 && unb64u(k.privateKey).length === 32 && !!privateKeyObject(k); } catch { return false; } };
+// The key pair in `file` (created, mode 0600, when missing). Throws if the file exists but is not a key pair (never silently replaced).
+export function loadOrCreateVapid(file) {
+  let k = null;
+  try { k = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw new Error(`${file}: ${e.message}`); }
+  if (k) { if (!validVapid(k)) throw new Error(`${file} is not a VAPID key pair`); return { publicKey: k.publicKey, privateKey: k.privateKey, created: false }; }
+  k = generateVapidKeys(); saveVapid(file, k); return { ...k, created: true };
+}
+export function saveVapid(file, { publicKey, privateKey }) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`; fs.writeFileSync(tmp, JSON.stringify({ publicKey, privateKey }), { mode: 0o600 }); fs.renameSync(tmp, file);
 }
 function privateKeyObject({ publicKey, privateKey }) {
   const pub = unb64u(publicKey);
