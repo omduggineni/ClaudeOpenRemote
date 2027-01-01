@@ -20,6 +20,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pluginFactories, mergeSettings } from './plugins/index.mjs';
+import { loadLegacyPlugin } from './plugins/legacy.mjs';
+import { Context } from '../web/kernel.mjs';
 import { harness as harnessById, enabled as enabledHarnesses, describe as describeHarnesses, refreshModels, parseSid } from './harnesses.mjs';
 import * as acpStore from './acp-store.mjs';
 
@@ -124,7 +126,7 @@ function transcriptItems(file) {
   return val;
 }
 // What a client is shown for a tool call's input (plugins may rewrite it, e.g. hide an injected command prefix).
-function shownInput(tool, input) { for (const p of plugins) if (p.displayInput) input = p.displayInput(tool, input); return input; }
+function shownInput(tool, input) { return kernel.waterfall('tool/input', input, tool); }
 function summarizeInput(i = {}, tool) {
   i = shownInput(tool, i);
   return i.command || i.file_path || i.pattern || i.url || i.description || i.prompt || JSON.stringify(i).slice(0, 200);
@@ -243,10 +245,10 @@ function sessionVersion(file, id) {
     }
     if (n) v += `+${n}.${size}.${Math.floor(mt)}`;
   } catch {}
-  for (const p of plugins) v += p.versionTag?.(id) || ''; // (e.g. masked text depends on the session's secrets)
+  v += kernel.collect('session/version', id).join(''); // (e.g. masked text depends on the session's secrets)
   return v;
 }
-const acpVersion = (x) => { let v = `acp.${x.updatedAt}`; for (const p of plugins) v += p.versionTag?.(x.id) || ''; return v; };
+const acpVersion = (x) => `acp.${x.updatedAt}` + kernel.collect('session/version', x.id).join('');
 function statusSnapshot() {
   const live = new Map(); for (const r of runs.values()) if (!r.done && r.sessionId) live.set(r.sessionId, r);
   const rows = [];
@@ -296,11 +298,11 @@ const runs = new Map(); // chatId -> run
 
 
 function emit(run, o) {
-  for (const p of plugins) p.filterEvent?.(run, o); // (e.g. redaction) before the event is buffered or sent
+  kernel.emit('run/filter', run, o); // (e.g. redaction) before the event is buffered or sent
   o.seq = ++run.seq; run.events.push(o);
   if (run.events.length > 20000) run.events.shift();
   for (const s of run.subs) s.write(o);
-  for (const p of plugins) if (p.onEvent) try { p.onEvent(run, o); } catch (e) { console.error(`plugin ${p.name}: onEvent failed:`, e.message); } // (e.g. push notifications) sees the final, filtered event
+  kernel.notify('run/event', run, o); // (e.g. push notifications) sees the final, filtered event
 }
 
 // Attach an event sink ({ open, write, end }) to a run: replay what the client missed, then follow live. Returns { close } to detach.
@@ -346,9 +348,10 @@ const ACP_SHIM = path.join(path.dirname(new URL(import.meta.url).pathname), 'acp
 
 // ---- plugins (see plugins/index.mjs). Created in createDevice(); `promptKinds` = event kinds a replay skips once answered.
 const BRIDGE_DIR = path.dirname(new URL(import.meta.url).pathname);
-let plugins = [], pluginOps = new Map();
-const promptKinds = new Set(['permission', 'question']);
-const eachPlugin = (hook, ...a) => { for (const p of plugins) p[hook]?.(...a); };
+// The kernel (web/kernel.mjs) is what plugins hang their features on; see plugins/legacy.mjs for the events the core raises and the registries it reads.
+let loaded = false;
+const kernel = new Context(), pluginOps = kernel.registry('ops'), activation = kernel.registry('activation');
+const promptKinds = new Set(['permission', 'question']); kernel.provide('promptKinds', promptKinds);
 
 // A run = a detached runner process (owns the `claude` child + a log of all its I/O) + this in-memory view of it.
 // The view is rebuilt by replaying the log, which is what lets the bridge restart without losing live sessions.
@@ -356,7 +359,7 @@ const eachPlugin = (hook, ...a) => { for (const p of plugins) p[hook]?.(...a); }
 // same name (`extensions` in the chat params), or announced one of the plugin's `legacyCaps` (clients from before the plugin API).
 function activePlugins(caps, extensions) {
   const c = Array.isArray(caps) ? caps : [], x = Array.isArray(extensions) ? extensions : [];
-  return new Set(plugins.filter((p) => p.clientUI === false || x.includes(p.name) || (p.legacyCaps || []).some((k) => c.includes(k))).map((p) => p.name));
+  return new Set(activation.entries().filter(([name, a]) => a.clientUI === false || x.includes(name) || a.legacyCaps.some((k) => c.includes(k))).map(([name]) => name));
 }
 function makeRun({ id, cwd, caps, extensions, startedAt, sock, dir, sessionId, harness }) {
   const run = { id, harness: harness || 'claude', sessionId: sessionId || null, cwd, dir, sock, caps: new Set(caps || []), plugins: activePlugins(caps, extensions), events: [], seq: 0, subs: new Set(), pending: new Map(),
@@ -364,7 +367,7 @@ function makeRun({ id, cwd, caps, extensions, startedAt, sock, dir, sessionId, h
   run.write = (o) => { const l = JSON.stringify(o) + '\n'; if (run.conn && !run.conn.destroyed) run.conn.write(l); else run.queue.push(l); };
   runs.set(id, run);
   emit(run, { kind: 'started', requestId: id });
-  eachPlugin('onRun', run);
+  kernel.emit('run/created', run);
   return run;
 }
 const toChild = (run, obj) => { if (!run.replaying) run.write({ w: JSON.stringify(obj) }); }; // replayed lines were already sent the first time
@@ -419,9 +422,7 @@ function startRun({ prompt, images, cwd, sessionId, model, permissionMode, effor
   // active plugins may add configuration: MCP servers and system prompt text (every harness), Claude Code settings such as hooks (harnesses
   // with `features.hooks`). Merged into one of each.
   let settings = null, mcp = null, sysPrompt = BRIDGE_PROMPT;
-  for (const p of plugins) {
-    if (!active.has(p.name)) continue;
-    const c = p.runConfig?.({ id, caps: capList, sessionId: sessionId || null, harness: h.id, features: h.features }); if (!c) continue;
+  for (const c of kernel.collect('run/config', active, { id, caps: capList, sessionId: sessionId || null, harness: h.id, features: h.features })) {
     if (c.settings && h.features.hooks) settings = settings ? mergeSettings(settings, c.settings) : c.settings;
     if (c.mcpServers) mcp = { ...mcp, ...c.mcpServers };
     if (c.systemPrompt) sysPrompt += c.systemPrompt;
@@ -480,7 +481,7 @@ function handleLine(run, line) {
   if (e.session_id && e.session_id !== run.sessionId) {
     run.sessionId = e.session_id; emit(run, { kind: 'session', sessionId: run.sessionId });
   }
-  eachPlugin('onLine', run, e);
+  kernel.emit('run/line', run, e);
   // Subagent (Agent tool) activity carries parent_tool_use_id: forward its steps tagged with `parent` so clients nest them
   // under the parent Agent card (same conversation), and ignore its streamed text/other chatter.
   const parent = e.parent_tool_use_id || undefined;
@@ -501,7 +502,7 @@ function handleLine(run, line) {
     }
   } else if (e.type === 'control_request' && e.request?.subtype === 'can_use_tool') {
     const r = e.request;
-    let veto = null; for (const p of plugins) if (!veto && run.plugins.has(p.name) && p.reviewPermission) veto = p.reviewPermission(run, r.tool_name, r.input); // (e.g. secrets policy)
+    const veto = kernel.bail('permission/review', run, r.tool_name, r.input); // (e.g. secrets policy)
     if (veto) { toChild(run, { type: 'control_response', response: { subtype: 'success', request_id: e.request_id, response: { behavior: 'deny', message: veto } } }); return; }
     const shown = shownInput(r.tool_name, r.input);
     const ev = { kind: 'permission', requestId: e.request_id, tool: r.tool_name, input: summarizeInput(r.input, r.tool_name),
@@ -622,7 +623,7 @@ async function acpPage(ps, p) {
   let all; try { all = await acpStore.items(h, ps.raw, row); } catch (e) { return err(502, `${h.name}: ${e.message}`); }
   const items = all.map((x) => (x.role === 'tool_use' ? { ...x, input: summarizeInput(x.input, x.name) } : x));
   const version = p.withVersion ? acpVersion(row) : undefined;
-  const shown = (body) => plugins.reduce((b, x) => (x.filterPage ? x.filterPage(p.id, b) : b), body);
+  const shown = (body) => kernel.waterfall('page/filter', body, p.id);
   if (p.limit == null) return ok(shown({ messages: items, cwd: row.cwd, title: row.title }));
   const total = items.length, limit = Math.min(Math.max(Number(p.limit) || 60, 1), 500);
   const end = Math.min(Math.max(Number(p.before ?? total) || 0, 0), total), start = Math.max(0, end - limit);
@@ -634,7 +635,7 @@ async function call(op, p = {}, { signal } = {}) {
   switch (op) {
     case 'info': { // `harnesses` only when there is a choice (or it is not Claude Code), so a Claude-only device answers exactly as before
       const hs = enabledHarnesses(), multi = hs.length !== 1 || hs[0].id !== 'claude';
-      return ok(Object.assign({ name: os.hostname().replace(/\.local$/, ''), folders: folders(), version: 3, attachments: true }, multi ? { harnesses: describeHarnesses() } : {}, ...plugins.map((x) => x.info?.() || {})));
+      return ok(Object.assign({ name: os.hostname().replace(/\.local$/, ''), folders: folders(), version: 3, attachments: true }, multi ? { harnesses: describeHarnesses() } : {}, ...kernel.collect('info')));
     }
     case 'sessions': {
       // mark sessions that currently have a live run (and whether it is blocked on an approval/question)
@@ -660,7 +661,7 @@ async function call(op, p = {}, { signal } = {}) {
       if (ps && ps.h !== 'claude') return acpPage(ps, p);
       const f = findTranscript(p.id); if (!f) return err(404, 'not found');
       const version = p.withVersion ? sessionVersion(f, p.id) : undefined; // taken BEFORE reading: the content is at least this new
-      const shown = (body) => plugins.reduce((b, x) => (x.filterPage ? x.filterPage(p.id, b) : b), body); // (e.g. session secrets masked)
+      const shown = (body) => kernel.waterfall('page/filter', body, p.id); // (e.g. session secrets masked)
       if (p.limit == null) return ok(shown(parseTranscript(f))); // legacy: whole transcript
       // paged: the `limit` items ending just before index `before` (default: the end). Indexes count from the start, so they stay valid as the chat grows.
       const { cwd, title, items } = transcriptItems(f), total = items.length;
@@ -716,7 +717,7 @@ async function stream(op, p = {}, sink) {
 }
 
 function start() {
-  eachPlugin('start');
+  kernel.emit('start');
   if (enabledHarnesses().length > 1 || enabledHarnesses()[0]?.id !== 'claude') { refreshModels(); setInterval(refreshModels, 30 * 60 * 1000).unref(); acpStore.rows({ wait: false }); }
   adoptRuns();
 }
@@ -726,16 +727,11 @@ function start() {
 export function createDevice({ fileKey, coordinator = null } = {}) {
   if (!fileKey) throw new Error('createDevice: fileKey required');
   FILE_KEY = fileKey;
-  if (!plugins.length) { // (one device per process: plugins are created once)
+  if (!loaded) { // (one device per process: plugins are created once)
+    loaded = true;
     const CORE_OPS = ['info', 'sessions', 'status', 'sessionMeta', 'session', 'runs', 'attachments', 'permission', 'answer', 'btw', 'commands', 'cancel'];
-    plugins = pluginFactories.map((f) => f({ runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR, harness: harnessById, coordinator: coordinator || { call: async () => ({ status: 503, body: { error: 'no coordinator' } }) } }));
-    for (const x of plugins) {
-      for (const k of x.promptKinds || []) promptKinds.add(k);
-      for (const [name, fn] of Object.entries(x.ops || {})) {
-        if (CORE_OPS.includes(name) || pluginOps.has(name)) throw new Error(`plugin ${x.name}: op "${name}" is already taken`);
-        pluginOps.set(name, fn);
-      }
-    }
+    const legacyCtx = { runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR, harness: harnessById, coordinator: coordinator || { call: async () => ({ status: 503, body: { error: 'no coordinator' } }) } };
+    for (const f of pluginFactories) loadLegacyPlugin(kernel, f, legacyCtx, { coreOps: CORE_OPS });
   }
   return { start, call, stream, file: serveFile };
 }

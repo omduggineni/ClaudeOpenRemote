@@ -1,0 +1,46 @@
+// Runs a hook-object device plugin (the API documented in index.mjs: create(ctx) -> { name, onRun, filterEvent, ops ... }) on the kernel
+// (web/kernel.mjs): every hook becomes a listener of a kernel event, every registration is undone when the plugin's scope is disposed.
+// The call order is the load order, exactly as when the core looped over a plugin array.
+//
+// Kernel events the device core raises (a native plugin listens to these with ctx.on; see index.mjs):
+//   start                            ()                       once, before live runs are adopted                          (emit)
+//   run/created                      (run)                    a run was created or adopted                                 (emit)
+//   run/line                         (run, line)              each parsed stream-json line of a run                        (emit)
+//   run/filter                       (run, event)             change an event in place before it is buffered / sent        (emit: a throw drops the event)
+//   run/event                        (run, event)             observe the final event after it was sent                    (notify)
+//   run/config                       (active, { id, caps, sessionId, harness, features })  -> { settings?, mcpServers?, systemPrompt? }  (collect)
+//   permission/review                (run, tool, input)       -> string: veto a permission prompt                          (bail)
+//   page/filter                      (body, sessionId)        -> body: rewrite a transcript page                           (waterfall)
+//   session/version                  (sessionId)              -> string appended to a session's cache version              (collect)
+//   tool/input                       (input, tool)            -> input shown on the approval card                          (waterfall)
+//   info                             ()                       -> fields added to the `info` op's reply                     (collect)
+// Kernel registries: `ops` (device op name -> async (params, { signal }) -> { status, body }), `activation` (plugin name -> { clientUI, legacyCaps }).
+// Kernel service: `promptKinds` (Set of event kinds that are prompts answered by the user).
+
+export function loadLegacyPlugin(root, factory, legacyCtx, { coreOps = [] } = {}) {
+  return root.plugin((ctx) => {
+    const p = factory(legacyCtx);
+    if (!p || typeof p.name !== 'string' || !p.name) throw new Error('plugin: needs a name');
+    ctx.name = `plugin ${p.name}`;
+    const { name } = p;
+    ctx.add('activation', name, { clientUI: p.clientUI, legacyCaps: p.legacyCaps || [] });
+    const set = ctx.inject('promptKinds');
+    if (set) for (const k of p.promptKinds || []) { if (!set.has(k)) ctx.effect(() => { set.add(k); return () => set.delete(k); }); }
+    for (const [op, fn] of Object.entries(p.ops || {})) {
+      if (coreOps.includes(op) || ctx.registry('ops').has(op)) throw new Error(`plugin ${name}: op "${op}" is already taken`);
+      ctx.add('ops', op, fn);
+    }
+    if (p.start) ctx.on('start', () => p.start());
+    if (p.onRun) ctx.on('run/created', (run) => p.onRun(run));
+    if (p.onLine) ctx.on('run/line', (run, line) => p.onLine(run, line));
+    if (p.filterEvent) ctx.on('run/filter', (run, o) => { p.filterEvent(run, o); });
+    if (p.onEvent) ctx.on('run/event', (run, o) => p.onEvent(run, o));
+    if (p.runConfig) ctx.on('run/config', (active, params) => (active.has(name) ? p.runConfig(params) || undefined : undefined));
+    if (p.reviewPermission) ctx.on('permission/review', (run, tool, input) => (run.plugins.has(name) ? p.reviewPermission(run, tool, input) || undefined : undefined));
+    if (p.filterPage) ctx.on('page/filter', (body, id) => p.filterPage(id, body));
+    if (p.versionTag) ctx.on('session/version', (id) => p.versionTag(id) || '');
+    if (p.displayInput) ctx.on('tool/input', (input, tool) => p.displayInput(tool, input));
+    if (p.info) ctx.on('info', () => p.info() || {});
+    ctx.legacy = p;
+  });
+}
