@@ -214,3 +214,6 @@ html,body{max-width:100%;overflow-x:hidden}
 /* harness dot (Pinwheel: one colour per agent harness, as on the icon blades) */
 .hdot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;flex-shrink:0;box-shadow:0 0 0 1px rgba(0,0,0,.35)}
 .opt .hdot{width:10px;height:10px;margin-right:10px}
+
+.chat-actions{display:contents}
+.safe-banner{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom) + 4px);text-align:center;font-size:12px;color:#ff9f0a;pointer-events:none}.safe-banner a{color:inherit;pointer-events:auto}

@@ -1,5 +1,11 @@
 // Pinwheel PWA — talks to the bridge on the same origin (Tailscale-only). Drives Claude Code, OpenCode, Antigravity, ... ("harnesses").
 const $app = document.getElementById('app');
+// The plugin kernel (kernel.mjs), given to setup() by boot.mjs. Everything optional (slash bar, extension menu, extensions, the client's own
+// slash commands) is a plugin of it; this file is the classic shell they hang on. `viewScope` lives as long as the current screen: slot
+// components mounted into it are disposed when the screen is rebuilt.
+let kernel = null, viewScope = null;
+const setView = (h) => { viewScope?.dispose(); viewScope = kernel?.extend('view') ?? null; $app.innerHTML = h; };
+const mountSlot = (name, el, props) => kernel?.inject('ui')?.mountSlot(name, el, props, viewScope);
 const LS = localStorage;
 const S = {
   token: LS.token || '', model: LS.model || 'sonnet', effort: LS.effort || 'medium', perm: LS.perm || 'acceptEdits', folder: LS.folder || '', harness: LS.harness || 'claude',
@@ -70,7 +76,7 @@ const devName = (id) => { const d = S.devices.find((x) => x.id === id); return d
 function selectDevice(id) {
   if (id === S.dev && S.info) return;
   S.dev = id; if (id) LS.dev = id; else delete LS.dev;
-  S.info = null; S.sessions = []; S.online = false; S.cmdsFor = null; S.cmds = null;
+  S.info = null; S.sessions = []; S.online = false; S.cmdsFor = null; S.cmds = null; kernel?.inject('deviceCommands')?.set([]);
   S.folder = (id && LS['folder:' + id]) || (!id && LS.folder) || '';
 }
 async function loadAll() {
@@ -208,19 +214,19 @@ function render() {
 }
 
 async function renderSetup() {
-  $app.innerHTML = `<div class="setup"><h1>Pinwheel</h1></div>`;
+  setView(`<div class="setup"><h1>Pinwheel</h1></div>`);
   let cfg = null; try { cfg = await (await fetch('/auth/config')).json(); } catch {}
   if (S.token) return; // signed in while we were asking
   if (cfg?.mode === 'oidc') { // this coordinator signs people in with tsidp (a Tailscale account); there is no token to type
-    $app.innerHTML = `<div class="setup"><h1>Pinwheel</h1>
+    setView(`<div class="setup"><h1>Pinwheel</h1>
       <p>Sign in with your Tailscale account to reach your computers.</p>
-      <a class="go" id="go" href="/auth/login">Sign in with Tailscale</a><p id="err"></p></div>`;
+      <a class="go" id="go" href="/auth/login">Sign in with Tailscale</a><p id="err"></p></div>`);
     return;
   }
-  $app.innerHTML = `<div class="setup"><h1>Pinwheel</h1>
+  setView(`<div class="setup"><h1>Pinwheel</h1>
     <p>Connected to <b>${esc(location.host)}</b>. Enter the bridge token printed by <code>run-bridge.sh</code> on your Mac.</p>
     <input id="tok" type="password" placeholder="Bridge token" autocapitalize="off" autocorrect="off">
-    <button class="go" id="go">Connect</button><p id="err"></p></div>`;
+    <button class="go" id="go">Connect</button><p id="err"></p></div>`);
   document.getElementById('go').onclick = async () => {
     S.token = document.getElementById('tok').value.trim(); LS.token = S.token;
     try { await api('/api/info'); await refresh(); render(); } catch { document.getElementById('err').textContent = 'Could not connect — check the token.'; }
@@ -301,8 +307,8 @@ function renderThumbs() {
 function wireComposer(id, onSend) {
   const ta = document.getElementById(id);
   const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px'; };
-  ta.oninput = () => { grow(); updateSlash(ta, grow); };
-  const go = () => { const t = ta.value.trim(); if (t || S.images.length) { ta.value = ''; grow(); updateSlash(ta, grow); routeSend(t, onSend); } };
+  ta.oninput = grow; // (the slash bar plugin listens to the same input events)
+  const go = () => { const t = ta.value.trim(); if (t || S.images.length) { ta.value = ''; grow(); ta.dispatchEvent(new Event('input')); routeSend(t, onSend); } };
   const file = document.getElementById('file');
   document.getElementById('attach').onclick = () => file.click();
   file.onchange = async () => {
@@ -310,8 +316,9 @@ function wireComposer(id, onSend) {
     file.value = ''; renderThumbs();
   };
   renderThumbs();
+  mountSlot('composer-slash', document.getElementById('slashbar'), { ta, grow, load: loadCommands });
   // while a run is going the button is Stop, unless a /btw side question is typed
-  document.getElementById('send').onclick = () => (id === 'reply' && S.chat?.running && !/^\/(btw|model|effort)\b/i.test(ta.value.trim()) ? stopChat() : go());
+  document.getElementById('send').onclick = () => (id === 'reply' && S.chat?.running && !clientCmd(ta.value.trim())?.def.midRun ? stopChat() : go());
   document.getElementById('opts').onclick = openOptions;
   // the pills are filters of the list AND the target of a new chat: a concrete choice sets both, "All" only widens the list (a new chat then goes where it last did)
   const f = document.getElementById('folder'); if (f) f.onchange = (e) => { S.filters.cwd = e.target.value; if (e.target.value) save('folder', e.target.value); refilter(); };
@@ -325,28 +332,13 @@ function wireComposer(id, onSend) {
 // ---------- slash commands
 // Handled in the client: /btw (side question, works mid-run), /model, /effort, /clear (the bridge starts a fresh CLI process per
 // message, so process-local state would not stick). Everything else (/compact, /context, skills, …) goes to the CLI as a normal prompt.
-const LOCAL_CMDS = ['btw', 'model', 'effort', 'clear', 'new'];
+const clientCmd = (t) => { const m = t.match(/^\/(\w[\w:-]*)\s*([\s\S]*)$/); const name = m?.[1].toLowerCase(); return m && kernel?.registry('commands').has(name) ? { name, arg: m[2].trim(), def: kernel.registry('commands').get(name) } : null; };
 function routeSend(t, onSend) {
-  const m = t.match(/^\/(\w[\w:-]*)\s*([\s\S]*)$/); const cmd = m?.[1].toLowerCase(), arg = m?.[2].trim();
-  if (!m || !LOCAL_CMDS.includes(cmd)) return onSend(t);
-  if (S.images.length) return alert('Images can only be attached to a regular message, not a /' + cmd + ' command.');
+  const hit = clientCmd(t);
+  if (!hit) return onSend(t);
+  if (S.images.length) return alert('Images can only be attached to a regular message, not a /' + hit.name + ' command.');
   const c = S.chat, note = (x) => { if (c) { c.msgs.push({ r: 's', t: x }); renderChat(true); } else alert(x); };
-  if (cmd === 'btw') {
-    if (!curH().features?.btw) return note(`/btw is not available for ${curH().name}.`);
-    if (!arg) return note('Usage: /btw <question>');
-    return c ? btw(c, arg) : alert('/btw asks a side question about the current session. Open a session first.');
-  }
-  if (cmd === 'clear' || cmd === 'new') {
-    if (c?.running) return note('Stop the current run before /clear.');
-    if (c) { c.sessionId = null; c.msgs = []; c.pending = []; c.error = null; c.lastSeq = 0; c.reqId = null; renderChat(); return note('Started a new conversation.'); }
-    return;
-  }
-  if (cmd === 'effort' && !curH().features?.effort) return note(`${curH().name} has no effort setting.`);
-  const map = cmd === 'model' ? modelsOf(curH().id) : EFFORTS, key = cmd === 'model' ? modelKey(curH().id) : cmd;
-  const hit = Object.keys(map).find((k) => k === arg.toLowerCase() || map[k].toLowerCase() === arg.toLowerCase());
-  if (!hit) return note(`/${cmd} ${Object.keys(map).join(' | ')}  (now: ${(cmd === 'model' ? modelOf(curH().id) : S[key]) || 'default'})`);
-  save(key, hit); const o = document.getElementById('opts'); if (o) o.innerHTML = optsLabel();
-  note(`${cmd === 'model' ? 'Model' : 'Effort'} set to ${map[hit]}.`);
+  hit.def.run(hit.arg, { chat: c, note });
 }
 async function btw(c, question) {
   const b = { r: 'b', q: question, a: null, loading: true }; c.msgs.push(b); renderChat();
@@ -358,20 +350,8 @@ async function btw(c, question) {
 }
 async function loadCommands() {
   const dev = S.chat ? S.chat.dev : S.dev, key = (dev || '') + '\0' + (S.chat?.cwd || S.folder) + '\0' + curH().id; if (S.cmdsFor === key) return false; S.cmdsFor = key;
-  try { S.cmds = await api('/api/commands?cwd=' + encodeURIComponent(S.chat?.cwd || S.folder || '') + (curH().id !== 'claude' ? '&harness=' + encodeURIComponent(curH().id) : ''), undefined, dev); return true; } catch { S.cmdsFor = null; return false; }
+  try { S.cmds = await api('/api/commands?cwd=' + encodeURIComponent(S.chat?.cwd || S.folder || '') + (curH().id !== 'claude' ? '&harness=' + encodeURIComponent(curH().id) : ''), undefined, dev); kernel?.inject('deviceCommands')?.set(S.cmds || []); return true; } catch { S.cmdsFor = null; return false; }
 }
-function updateSlash(ta, grow) {
-  const bar = document.getElementById('slashbar'); if (!bar) return;
-  const m = ta.value.match(/^\/([\w:-]*)$/);
-  if (!m) { bar.hidden = true; return; }
-  loadCommands().then((ok) => ok && ta.value.startsWith('/') && updateSlash(ta, grow));
-  const q = m[1].toLowerCase(), all = [...new Set([...LOCAL_CMDS, ...(S.cmds || [])])];
-  const hits = all.filter((n) => n.toLowerCase().startsWith(q)).concat(all.filter((n) => !n.toLowerCase().startsWith(q) && n.toLowerCase().includes(q))).slice(0, 12);
-  bar.hidden = !hits.length;
-  bar.innerHTML = hits.map((n) => `<button data-c="${esc(n)}">/${esc(n)}</button>`).join('');
-  bar.onclick = (e) => { const b = e.target.closest('button'); if (b) { ta.value = '/' + b.dataset.c + ' '; grow(); bar.hidden = true; ta.focus(); } };
-}
-
 const unified = () => !S.noAll && Array.isArray(S.all);
 const sessLabel = () => {
   if (unified()) return `Sessions${S.devices.length > 1 ? ` (${S.devices.length} computers)` : S.info?.name ? ` (${esc(S.info.name)})` : ''}${S.online ? '' : ` · ${esc(devName(S.dev) || 'computer')} offline`}`;
@@ -431,14 +411,14 @@ function updateHome() {
 }
 function buildHome() {
   const draft = document.getElementById('prompt')?.value || '';
-  $app.innerHTML = `<div class="screen">
+  setView(`<div class="screen">
     <div class="header"><button class="circle" id="refresh" title="Refresh"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg></button>
       <div class="pillbar">${S.searching ? `<input id="q" placeholder="Search sessions and chats" value="${esc(S.query)}">` : `<button class="ic" id="srch" aria-label="Search"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></button>`}<button class="dots" id="menu" aria-label="${S.searching ? 'Close search' : 'Sign out'}">${S.searching ? '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>' : '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>'}</button></div></div>
     <div class="scroll"><h1>Code</h1>
       <div class="label" id="sesslabel">${sessLabel()}</div>
       <div id="sessions">${sessionsHTML()}</div>
       <div id="hits">${hitsHTML()}</div>
-    </div>${composerHTML('prompt', `Start a coding session${S.devices.length > 1 && !S.filters.dev && devName(S.dev) ? ` on ${esc(devName(S.dev))}` : ''}`, true)}</div>`;
+    </div>${composerHTML('prompt', `Start a coding session${S.devices.length > 1 && !S.filters.dev && devName(S.dev) ? ` on ${esc(devName(S.dev))}` : ''}`, true)}</div>`);
   document.getElementById('refresh').onclick = refresh;
   const srch = document.getElementById('srch'); if (srch) srch.onclick = () => { S.searching = true; buildHome(); document.getElementById('q').focus(); };
   const q = document.getElementById('q'); if (q) q.oninput = (e) => onSearchInput(e.target.value);
@@ -521,15 +501,15 @@ function renderChat(keepScroll) { return document.getElementById('msgs') ? updat
 const chatTitleHTML = (c) => (multiH() || chatHarness(c) !== 'claude' ? hDot(hOf(chatHarness(c))) : '') + esc(base(c.cwd)) + (S.devices.length > 1 && devName(c.dev) ? `<small class="devtag">${esc(devName(c.dev))}</small>` : '');
 function buildChat() {
   const c = S.chat;
-  $app.innerHTML = `<div class="screen"><div class="chat-head"><button class="circle sm" id="back" aria-label="Back">‹</button><b>${chatTitleHTML(c)}</b>${extButtonHTML()}</div>
-    <div class="msgs" id="msgs"></div>${composerHTML('reply', 'Reply', false)}</div>`;
+  setView(`<div class="screen"><div class="chat-head"><button class="circle sm" id="back" aria-label="Back">‹</button><b>${chatTitleHTML(c)}</b><span class="chat-actions" id="chat-actions"></span></div>
+    <div class="msgs" id="msgs"></div>${composerHTML('reply', 'Reply', false)}</div>`);
   const m = document.getElementById('msgs');
   m.addEventListener('scroll', () => { if (m.scrollTop < 400 && S.chat?.histStart && !S.chat.histErr) loadOlder(); }, { passive: true });
   m.addEventListener('toggle', (e) => { const d = e.target; if (d.matches?.('details.tool')) (d.open ? S.chat.open.add(d.dataset.id) : S.chat.open.delete(d.dataset.id)); }, true);
   m.addEventListener('click', async (e) => { const b = e.target.closest('.cpy'); if (!b) return;
     const ok = await copyText(b.closest('.cb').querySelector('code').textContent); b.textContent = ok ? 'Copied' : 'Copy failed'; setTimeout(() => { if (b.isConnected) b.textContent = 'Copy'; }, 1500); });
-  document.getElementById('back').onclick = () => { stopVoice(); closeExtMenu(); extLeave(); S.chat = null; refresh(); buildHome(); };
-  const xb = document.getElementById('exts'); if (xb) xb.onclick = (ev) => { ev.stopPropagation(); toggleExtMenu(xb, S.chat); };
+  document.getElementById('back').onclick = () => { stopVoice(); extLeave(); S.chat = null; refresh(); buildHome(); };
+  mountSlot('chat-actions', document.getElementById('chat-actions'), { chat: S.chat, info: () => S.info });
   wireComposer('reply', sendChat);
   updateMsgs(false);
 }
@@ -610,33 +590,15 @@ async function extCall(op, params = {}, dev = S.dev) { return (await rpc()).remo
 function openFromLink(t) {
   if (!t || typeof t !== 'object') return;
   if (S.chat && t.sessionId && S.chat.sessionId === t.sessionId && (S.chat.dev || '') === (t.dev || S.chat.dev || '')) return; // already on screen
-  if (S.chat) { stopVoice(); closeExtMenu(); extLeave(); S.chat = null; }
+  if (S.chat) { stopVoice(); extLeave(); S.chat = null; }
   if (t.sessionId) openChat(t.sessionId, t.cwd || S.folder, undefined, t.dev || undefined); else { refresh(); buildHome(); }
 }
-let EXTS = [], EXT_IDS = [], EXT_EVENTS = new Map(), PROMPT_KINDS = new Set(['permission', 'question']);
-async function loadExtensions() { // a broken extension is skipped (logged); the app runs without it
-  let mods = {}; try { mods = await import('/ext/index.mjs'); } catch (e) { console.error('extensions failed to load', e); }
-  EXTS = Object.values(mods).map((f) => { try { return f({ api, call: extCall, esc, state: () => ({ chat: S.chat, dev: S.dev, devices: S.devices }) }); } catch (e) { console.error('extension failed to start', e); return null; } }).filter(Boolean);
-  EXT_IDS = EXTS.map((x) => x.id);
-  EXT_EVENTS = new Map(EXTS.flatMap((x) => Object.entries(x.events || {})));
-  for (const x of EXTS) for (const k of x.promptKinds || []) PROMPT_KINDS.add(k);
-}
-const extItems = (c) => EXTS.filter((x) => x.available?.(S.info)).flatMap((x) => (x.menu?.(c) || []).map((it) => ({ ...it, ext: x.name })));
-const extLeave = () => EXTS.forEach((x) => x.onLeave?.());
-const extButtonHTML = () => (S.chat && extItems(S.chat).length ? '<button class="circle sm" id="exts" aria-label="Extensions" aria-haspopup="menu" title="Extensions">🧩</button>' : '<span class="sm-sp"></span>');
-let extMenu = null;
-function closeExtMenu() { if (extMenu) { extMenu.remove(); extMenu = null; document.removeEventListener('click', closeExtMenu, true); } }
-function toggleExtMenu(btn, c) {
-  if (extMenu) return closeExtMenu();
-  const items = extItems(c); if (!items.length) return;
-  const m = document.createElement('div'); m.className = 'xmenu'; m.setAttribute('role', 'menu');
-  m.innerHTML = items.map((it, i) => `<button role="menuitem" data-i="${i}" title="${esc(it.ext)}"><span class="xi">${esc(it.icon || '•')}</span>${esc(it.label)}</button>`).join('');
-  const r = btn.getBoundingClientRect(); m.style.top = `${r.bottom + 6}px`; m.style.right = `${Math.max(8, innerWidth - r.right)}px`;
-  m.onclick = (ev) => { const b = ev.target.closest('[data-i]'); if (!b) return; ev.stopPropagation(); closeExtMenu(); items[+b.dataset.i].run(); };
-  document.body.appendChild(m); extMenu = m;
-  setTimeout(() => document.addEventListener('click', closeExtMenu, true)); // any other tap closes it
-}
-
+// Extensions register in the kernel's `extensions` registry (plugins/extensions.mjs); reading it live means an extension can be unloaded.
+const exts = () => (kernel ? kernel.registry('extensions').entries().map(([, x]) => x) : []);
+const extIds = () => exts().map((x) => x.id).filter(Boolean);
+const extEvent = (kind) => exts().find((x) => x.events?.[kind])?.events[kind];
+const promptKinds = () => new Set(['permission', 'question', ...exts().flatMap((x) => x.promptKinds || [])]);
+const extLeave = () => exts().forEach((x) => x.onLeave?.());
 // ---------- chat streaming
 // The run lives on the Mac and keeps going if this page is suspended/closed. We re-attach and replay missed events.
 // An opener starts a stream and resolves to { status, json() } (refused: 409 / 404 ...) or { status: 200, events } (async iterable of events).
@@ -661,7 +623,7 @@ async function sendChat(prompt) {
   const id = newId();
   const h = chatHarness(c); c.harness = h;
   c.msgs.push({ r: 'u', t: prompt, imgs: images.map((i) => i.url) }); c.error = null; c.lastSeq = 0; c.reqId = id; c.gotEvent = false; c.attached = false; c.offlineTries = 0;
-  await streamRun(streamOpener('chat', { id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: modelOf(h) || undefined, effort: S.effort, permissionMode: S.perm, ...(h !== 'claude' ? { harness: h } : {}), caps: ['question'], extensions: EXT_IDS }, c.dev));
+  await streamRun(streamOpener('chat', { id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: modelOf(h) || undefined, effort: S.effort, permissionMode: S.perm, ...(h !== 'claude' ? { harness: h } : {}), caps: ['question'], extensions: extIds() }, c.dev));
 }
 
 async function streamRun(open) {
@@ -710,7 +672,7 @@ const refreshQuiet = () => { const dev = S.dev; return Promise.all([api('/api/se
 
 function onEvent(e, c) {
   let text = '';
-  if (e.seq && !PROMPT_KINDS.has(e.kind)) { if (e.seq <= c.lastSeq) return ''; c.lastSeq = e.seq; }
+  if (e.seq && !promptKinds().has(e.kind)) { if (e.seq <= c.lastSeq) return ''; c.lastSeq = e.seq; }
   switch (e.kind) {
     case 'started': c.reqId = e.requestId; c.gotEvent = true; c.status = null; break;
     case 'session': c.sessionId = e.sessionId; break;
@@ -718,13 +680,13 @@ function onEvent(e, c) {
     case 'tool_use': addTool(c, e.parent, { id: e.id, name: e.name, t: e.input }); break;
     case 'tool_result': setToolResult(c, e.parent, e.id, e.text, e.isError); break;
     case 'permission': if (c.pending.some((p) => p.requestId === e.requestId)) return ''; c.pending.push(e); if (S.voice.on && S.chat === c) askPermByVoice(e); break;
-    case 'permission_cancelled': EXTS.forEach((x) => x.onCancel?.(c, e.requestId)); c.pending = c.pending.filter((p) => p.requestId !== e.requestId); c.questions = (c.questions || []).filter((p) => p.requestId !== e.requestId); break;
+    case 'permission_cancelled': exts().forEach((x) => x.onCancel?.(c, e.requestId)); c.pending = c.pending.filter((p) => p.requestId !== e.requestId); c.questions = (c.questions || []).filter((p) => p.requestId !== e.requestId); break;
     case 'question': if ((c.questions ||= []).some((p) => p.requestId === e.requestId)) return ''; c.questions.push(e); break;
     case 'status': c.status = e.text; break;
     case 'compact': c.status = null; c.msgs.push({ r: 'c', t: `Conversation compacted${e.pre && e.post ? ` (${Math.round(e.pre / 1000)}k → ${Math.round(e.post / 1000)}k tokens)` : ''}` }); break;
     case 'done': c.sawDone = true; if (e.isError) c.error = e.text; else if (!c.attached && c.msgs[c.msgs.length - 1]?.r !== 'a' && e.text) c.msgs.push({ r: 'a', t: e.text }); break;
     case 'error': c.error = e.text; c.sawDone = true; break;
-    default: EXT_EVENTS.get(e.kind)?.(c, e, S.chat === c);
+    default: extEvent(e.kind)?.(c, e, S.chat === c);
   }
   show(c, true); return text;
 }
@@ -795,10 +757,18 @@ function refreshVoiceUI() {
   document.getElementById('mic')?.classList.toggle('rec', S.voice.listening && !S.voice.on);
 }
 
-// ---------- boot
-if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js');
-navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'open' && S.token) openFromLink(e.data.chat); });
-loadExtensions().then(() => {
+// ---------- boot (called by boot.mjs: setup, then the plugins load, then start)
+// `host` is the service plugins get: the extension API (api, call, esc, state) plus `app`, the internals the client's own slash commands need.
+export function setup(k) {
+  kernel = k;
+  const refreshOpts = () => { const o = document.getElementById('opts'); if (o) o.innerHTML = optsLabel(); };
+  const newConversation = (c) => { c.sessionId = null; c.msgs = []; c.pending = []; c.error = null; c.lastSeq = 0; c.reqId = null; renderChat(); };
+  kernel.provide('host', { api, call: extCall, esc, state: () => ({ chat: S.chat, dev: S.dev, devices: S.devices }),
+    app: { S, curH, modelsOf, modelOf, modelKey, save, EFFORTS, refreshOpts, btw, newConversation } });
+}
+export async function start() {
+  if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js');
+  navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'open' && S.token) openFromLink(e.data.chat); });
   render(); if (S.token) { refresh(); setInterval(() => { if (!S.chat && !document.hidden) refresh(); }, 5000); }
   const m = location.hash.match(/^#open=(.+)$/); if (m) { history.replaceState(null, '', location.pathname + location.search); if (S.token) try { openFromLink(JSON.parse(decodeURIComponent(m[1]))); } catch {} }
-});
+}
