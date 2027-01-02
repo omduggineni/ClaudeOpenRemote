@@ -14,6 +14,16 @@
 <link rel="icon" href="/pinwheel.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
 <title>Pinwheel</title>
+<script>
+// Android PWA: at launch 100dvh/100% can be computed from a stale, too-tall viewport (it includes the system bars) until something
+// forces a re-layout. Pin the app height to the real visible height and re-measure whenever it may have changed.
+(function(){var r=document.documentElement,t;function f(){var h=Math.min(innerHeight,(window.visualViewport||{}).height||1e9);if(h>0&&h<1e9)r.style.setProperty('--app-h',h+'px')}
+function go(){f();clearTimeout(t);t=setTimeout(f,300)}
+f();addEventListener('resize',f);addEventListener('orientationchange',go);addEventListener('pageshow',go);addEventListener('focus',go);addEventListener('DOMContentLoaded',go);addEventListener('load',go);
+document.addEventListener('visibilitychange',function(){if(!document.hidden)go()});
+if(window.visualViewport)visualViewport.addEventListener('resize',f);
+[100,500,1500].forEach(function(d){setTimeout(f,d)})})();
+</script>
 </head>
 <body>
 <div id="app"></div>
