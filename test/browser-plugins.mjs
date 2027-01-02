@@ -58,7 +58,7 @@ const until = async (fn, what, ms = 8000) => { const t0 = Date.now(); for (;;) {
   assert.ok((await loaded(page)).includes('hello'), 'its web part was fetched over the socket and loaded');
   assert.equal(await page.evaluate(() => window.pinwheel.registry('commands').has('hello-web')), true, 'and it registered its command');
   assert.equal((await op(page, 'hello')).body.v, '1.0.0', 'the computer runs its device part'); assert.equal((await op(page, 'hello.ping')).body.v, '1.0.0', 'the coordinator its coordinator part');
-  if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'settings.png') });
+  if (process.env.SHOTS) { await page.setViewportSize({ width: 390, height: 1900 }); await page.waitForTimeout(300); await page.screenshot({ path: path.join(process.env.SHOTS, 'settings.png') }); await page.setViewportSize({ width: 390, height: 844 }); }
   ok('an installed package shows up in Settings and all three parts run');
 
   // the switch: off -> every part stops, live
@@ -78,7 +78,14 @@ const until = async (fn, what, ms = 8000) => { const t0 = Date.now(); for (;;) {
   await flip(page, 'secrets'); assert.equal(await on(page, 'secrets'), false);
   assert.ok(!(await loaded(page)).includes('secrets'), 'the app half'); await until(async () => (await op(page, 'info')).body.secrets === undefined, 'the computer half to stop');
   assert.equal(await page.evaluate(() => window.pinwheel.registry('extensions').has('secrets')), false);
-  await flip(page, 'secrets'); assert.equal(await on(page, 'secrets'), true); assert.ok((await loaded(page)).includes('secrets')); await until(async () => (await op(page, 'info')).body.secrets === true, 'the computer half to start');
+  // another phone sees the coordinator's choice for BOTH halves (not its own localStorage), and switching it back on there is seen here after a reload
+  { const b = await open(); await settings(b.page); assert.equal(await on(b.page, 'secrets'), false); assert.match(await text(b.page, 'secrets'), /\bOff\b/, 'the row says Off, not "On" with the switch off');
+    assert.ok(!(await loaded(b.page)).includes('secrets'), 'the app half is not loaded on the other phone either'); assert.equal(await b.page.evaluate(() => window.pinwheel.registry('extensions').has('secrets')), false);
+    assert.equal(await b.page.evaluate(() => localStorage['plugins.off'] ?? null), null, 'and nothing was written to this browser\'s own list');
+    await flip(b.page, 'secrets'); assert.equal(await on(b.page, 'secrets'), true); assert.ok((await loaded(b.page)).includes('secrets')); assert.match(await text(b.page, 'secrets'), /\bOn\b/);
+    await b.ctx.close(); }
+  await page.reload(); await page.waitForSelector('.sess'); await until(async () => (await loaded(page)).includes('secrets'), 'the first phone to follow the coordinator after a reload'); await until(async () => (await op(page, 'info')).body.secrets === true, 'the computer half to start');
+  assert.equal(await page.evaluate(() => localStorage['plugins.off'] ?? null), null); await settings(page); assert.equal(await on(page, 'secrets'), true);
   // the coordinator's own built-ins
   await flip(page, 'vault'); assert.equal(await on(page, 'vault'), false); assert.match(await text(page, 'vault'), /\bOff\b/); await flip(page, 'vault'); assert.equal(await on(page, 'vault'), true);
   await flip(page, 'push-key'); assert.equal(await on(page, 'push-key'), false); await flip(page, 'push-key'); assert.equal(await on(page, 'push-key'), true);

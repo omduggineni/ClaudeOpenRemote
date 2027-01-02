@@ -44,7 +44,10 @@ export default function settings(ctx) {
           const a = await host.call('plugins.set', { id: r.id, enabled: want }, '');
           if (a?.status !== 200) { setNote(`${r.title}: ${a?.body?.error || 'the coordinator did not answer'}.`); return; }
         }
-        if (!r.remoteRow && mgr.list().some((w) => w.name === r.name)) ok = want ? await mgr.enable(r.name) : await mgr.disable(r.name);
+        const w = mgr.list().find((x) => x.name === r.name);
+        if (r.coord && !r.remoteRow) await mgr.refreshRemote({ force: true }); // (its app half follows the coordinator's answer, on every phone)
+        if (w && !r.remoteRow && !w.coordinator && !r.coord) ok = want ? await mgr.enable(r.name) : await mgr.disable(r.name);
+        else if (w && r.coord && !r.remoteRow && want) ok = await mgr.enable(r.name); // (on: also what it stands on, and forget an old local "off")
         if (!ok) setNote(`${r.title} cannot be changed${mgr.safe ? ' in safe mode' : ''}.`);
         await reload();
       } finally { setBusy(null); setRows(sorted()); }

@@ -39,7 +39,11 @@ function createManager(staticDefs, { fetchWeb = null } = {}) {
   const readOff = () => { try { return new Set(JSON.parse(LS[OFF] || '[]')); } catch { return new Set(); } };
   const writeOff = (s) => { if (s.size) LS[OFF] = JSON.stringify([...s]); else delete LS[OFF]; };
   const def = (n) => defs.find((d) => d.name === n);
-  const wants = (d, off) => (safe ? !!d.essential : d.remote ? d.remoteOn : d.locked || !off.has(d.name));
+  // A plugin the coordinator also lists (attachments, secrets, push: an app half and a computer half) is switched ONLY by the coordinator, so every phone agrees; the
+  // rest of the page's own plugins are this browser's choice (localStorage).
+  let coordState = new Map();
+  const coordOn = (d) => { const c = coordState.get(d.name); return !c || c.enabled; };
+  const wants = (d, off) => (safe ? !!d.essential : d.remote ? d.remoteOn : (d.locked || !off.has(d.name)) && coordOn(d));
   const effective = (d, off = readOff()) => wants(d, off) && (d.deps || []).every((n) => { const x = def(n); return x && effective(x, off); });
   const closure = (names, next) => { const out = new Set(); const walk = (n) => { if (out.has(n)) return; out.add(n); for (const m of next(n)) walk(m); }; names.forEach(walk); return out; };
   const dependents = (n) => defs.filter((d) => (d.deps || []).includes(n)).map((d) => d.name);
@@ -58,8 +62,10 @@ function createManager(staticDefs, { fetchWeb = null } = {}) {
       try { return await import(url); } finally { URL.revokeObjectURL(url); }
     } });
   let syncing = null, lastSync = 0;
-  async function syncRemote(web) { // web: [{ id, version, sha256, description, enabled }] (op plugins.list)
+  async function syncRemote(web, plugins = []) { // web: [{ id, version, sha256, description, enabled }], plugins: the coordinator's whole list (op plugins.list)
+    coordState = new Map(plugins.map((p) => [p.id, p]));
     const want = new Map(web.map((w) => [w.id, w])), off = readOff();
+    let dropped = false; for (const id of coordState.keys()) if (off.delete(id)) dropped = true; if (dropped) writeOff(off); // (an old local choice for a plugin the coordinator owns is forgotten)
     for (const d of [...defs]) if (d.remote && (!want.has(d.name) || want.get(d.name).sha256 !== d.sha256)) { unload(d); defs.splice(defs.indexOf(d), 1); }
     for (const w of web) {
       if (defs.some((d) => d.name === w.id && !d.remote)) continue; // (a built-in's name: the coordinator refuses those, so this is only a guard)
@@ -67,12 +73,13 @@ function createManager(staticDefs, { fetchWeb = null } = {}) {
       if (cur) { cur.remoteOn = !!w.enabled; continue; }
       defs.push(remoteDef(w));
     }
-    for (const d of defs) if (d.remote) { if (effective(d, off)) await load(d); else unload(d); }
+    for (const d of [...defs].reverse()) if (!effective(d, off) && handles.has(d.name)) unload(d);
+    for (const d of defs) if (effective(d, off) && !handles.has(d.name) && !errors.has(d.name)) await load(d);
     emit();
   }
   return {
     safe,
-    list: () => { const off = readOff(); return defs.map((d) => ({ name: d.name, title: d.title || d.name, description: d.description || '', essential: !!d.essential, locked: !!d.locked, remote: !!d.remote, version: d.version || null, deps: d.deps || [],
+    list: () => { const off = readOff(); return defs.map((d) => ({ name: d.name, title: d.title || d.name, description: d.description || '', essential: !!d.essential, locked: !!d.locked, remote: !!d.remote, coordinator: coordState.has(d.name), version: d.version || null, deps: d.deps || [],
       enabled: effective(d, off), loaded: handles.has(d.name), error: errors.get(d.name) || null })); },
     async start() { const off = readOff(); for (const d of defs) if (effective(d, off)) await load(d); emit(); },
     async enable(name) { // and what it needs
@@ -98,7 +105,7 @@ function createManager(staticDefs, { fetchWeb = null } = {}) {
       if (!force && Date.now() - lastSync < 60000) return null;
       lastSync = Date.now();
       return (syncing = (async () => {
-        try { const r = await fetchWeb(null); if (r?.status === 200) { await syncRemote(r.body.web || []); return r.body; } } catch (e) { console.error('plugins: could not ask the coordinator', e); } finally { syncing = null; }
+        try { const r = await fetchWeb(null); if (r?.status === 200) { await syncRemote(r.body.web || [], r.body.plugins || []); return r.body; } } catch (e) { console.error('plugins: could not ask the coordinator', e); } finally { syncing = null; }
         return null;
       })());
     },
