@@ -140,13 +140,13 @@ test('secrets on a harness without hooks: MCP server with run_with_secrets, valu
   const j = JSON.parse(text(r.events));
   assert.equal(j.mcp[0].name, 'crsecrets'); assert.equal(j.mcp[0].args.at(-1), 'exec');
   // a live run with the extension, a secret saved through the dialog, then run_with_secrets through the control socket
-  let id, rid;
+  let id, rid, sessionKnown = false;
   const live = chat({ prompt: 'hang on', extensions: ['secrets'] }, { onEvent: async (e) => {
     if (e.kind === 'started') id = e.requestId;
+    if (e.kind === 'session') sessionKnown = true;
     if (e.kind === 'secret') await api('POST', '/api/secret', { chatId: id, requestId: e.requestId, value: 's3cr3t-value-42', persist: false });
   } });
-  while (!id) await sleep(50);
-  await sleep(300);
+  while (!id || !sessionKnown) await sleep(50);   // (the secret is filed under the session id once the harness has reported it: wait for that, not for a fixed time)
   assert.match((await ctl({ op: 'exec', run: id, command: 'echo hi' }, 5000)).error, /No secrets are saved/, 'no secrets: not a general-purpose shell');
   const req = await ctl({ op: 'request', run: id, rid: 'r1', name: 'TOKEN', description: 'test' }, 5000);
   assert.equal(req.status, 'saved');

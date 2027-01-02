@@ -135,19 +135,24 @@ const ctlTo = (srv, msg) => new Promise((resolve, reject) => {
   const s = net.connect(path.join(srv.dirs.runs, 'ctl.sock')); let b = ''; const t = setTimeout(() => { s.destroy(); reject(new Error('ctl timeout')); }, 8000);
   s.on('data', (d) => { b += d; if (b.includes('\n')) { clearTimeout(t); s.destroy(); resolve(JSON.parse(b.split('\n')[0])); } }); s.on('error', reject); s.write(JSON.stringify(msg) + '\n');
 });
+// The run's session id, once the CLI has reported it (the run's event log says so). A secret asked for before that is filed under the run id.
+async function sessionOf(srv, run) {
+  const ac = new AbortController(), r = await fetch(`${srv.base}/api/runs/${run}/events?after=0`, { headers: H, signal: ac.signal }), rd = r.body.getReader(); let t = '';
+  while (!/"kind":"session"/.test(t)) { const { value, done } = await rd.read(); if (done) break; t += new TextDecoder().decode(value); }
+  ac.abort(); return JSON.parse(t.split('\n').find((l) => l.includes('"kind":"session"')).slice(6)).sessionId;
+}
 async function liveRun(srv) { // a run that stays live (fake claude waits); its id is the vault key while it has no session id
   const ac = new AbortController(); const r = await fetch(srv.base + '/api/chat', { method: 'POST', headers: H, body: JSON.stringify({ prompt: 'slow', cwd: fx.files, extensions: ['secrets'] }), signal: ac.signal });
   const rd = r.body.getReader(); let t = ''; while (!t.includes('requestId')) t += new TextDecoder().decode((await rd.read()).value);
-  const id = JSON.parse(t.split('\n').find((l) => l.startsWith('data: ')).slice(6)).requestId; ac.abort(); return id;
+  const id = JSON.parse(t.split('\n').find((l) => l.startsWith('data: ')).slice(6)).requestId; ac.abort();
+  await sessionOf(srv, id);   // (wait for the session id itself: a fixed pause is not enough on a busy machine)
+  return id;
 }
 async function saveSecret(srv, run, name, value) {
   const asked = ctlTo(srv, { op: 'request', run, name, rid: 'r-' + name }); await sleep(300); // (the dialog is pending while this connection stays open)
   const a = await api(srv)('POST', '/api/secret', { chatId: run, requestId: 'r-' + name, value, persist: true }); assert.equal(a.body.ok, true);
   assert.equal((await asked).status, 'saved');
-  // the vault is keyed by the session id (the run id only until the CLI reports one)
-  const ac = new AbortController(), r = await fetch(`${srv.base}/api/runs/${run}/events?after=0`, { headers: H, signal: ac.signal }), rd = r.body.getReader(); let t = '';
-  while (!/"kind":"session"/.test(t)) { const { value, done } = await rd.read(); if (done) break; t += new TextDecoder().decode(value); }
-  ac.abort(); return JSON.parse(t.split('\n').find((l) => l.includes('"kind":"session"')).slice(6)).sessionId;
+  return sessionOf(srv, run);   // the vault is keyed by the session id (the run id only until the CLI reports one)
 }
 const has = async (srv, id, name) => { const l = (await api(srv)('GET', `/api/secrets?sessionId=${id}`)).body; return Array.isArray(l) && l.some((e) => e.name === name); };
 // the database as the coordinator's SQLite sees it: every stored blob, as text (WAL included: the values may not be checkpointed yet)
