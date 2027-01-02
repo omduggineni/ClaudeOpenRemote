@@ -126,6 +126,7 @@ const flip = async (page, name) => { await (await sw(page, name)).click(); await
   await page.click('#set-back'); await page.waitForSelector('.sess'); await page.click('.sess'); await page.waitForSelector('textarea'); await page.waitForTimeout(300);
   await page.fill('textarea', '/'); await page.waitForTimeout(200); assert.ok((await bar(page)).length > 5); await page.click('#back'); await page.waitForSelector('.sess');
   await page.click('#settings'); await page.waitForSelector('.settings'); await flip(page, 'slash-bar');
+  assert.equal(await page.innerText('.prow[data-plugin="slash-bar"] em'), 'Off', 'a plugin I switched off does not claim to need something that is on');
   await page.click('#set-back'); await page.click('.sess'); await page.waitForSelector('textarea'); await page.waitForTimeout(300);
   await page.fill('textarea', '/'); await page.waitForTimeout(200); assert.deepEqual(await bar(page), []); ok('a plugin switched off in Settings is really gone from the next screen');
 
