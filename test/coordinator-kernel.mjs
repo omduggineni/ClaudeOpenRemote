@@ -58,7 +58,7 @@ test('callDevice reaches the linked device over its peer, 503 when it is not con
   const calls = []; const seen = new Promise((r) => { host.kernel.on('device/link', (d) => r(d)); });
   const peer = { remote: { call: async (op, params) => { calls.push([op, params]); return { status: 200, body: { echoed: op } }; } } };
   host.deviceLinked({ account: 'a', device: 'd' }, peer);
-  got = await seen; assert.deepEqual((await got.call('ping', { n: 1 })).body, { echoed: 'ping' }); assert.deepEqual(calls, [['ping', { n: 1 }]]);
+  got = await seen; assert.deepEqual((await got.call('ping', { n: 1 })).body, { echoed: 'ping' }); assert.deepEqual(calls, [['link.plugins', { disabled: [], packages: [] }], ['ping', { n: 1 }]], 'a device that connects is told which plugins to run, first');
   host.deviceGone({ account: 'a', device: 'd' }, peer);
   assert.equal((await got.call('ping', {})).status, 503, 'after the link closed');
 });

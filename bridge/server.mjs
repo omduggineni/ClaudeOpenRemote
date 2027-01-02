@@ -25,6 +25,7 @@ const LOOPBACK_OK = process.env.SERVE_LOOPBACK === '1'; // needed for `tailscale
 const dataDir = process.env.CR_DATA_DIR || path.join(process.env.CR_HOME || os.homedir(), '.claude-remote', 'coordinator');
 const plugins = await createPluginHost({ dataDir, admin: true });
 const device = createDevice({ fileKey: TOKEN, coordinator: plugins.inProcess({ account: 'local', device: 'local' }) });
+plugins.attachLocalDevice((set) => device.plugins.apply(set)); // (no link here: the coordinator half tells the device what to run by a function call)
 const { handler, upgrade } = createCoordinator({ device, token: TOKEN, plugins, webDir: path.join(BRIDGE_DIR, '..', 'web'), loopbackOk: LOOPBACK_OK, allowedHosts: allowedHosts() });
 
 plugins.start();

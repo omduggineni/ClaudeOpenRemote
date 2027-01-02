@@ -7,6 +7,8 @@
 //                              everything else is off there, so a broken plugin can never make the app unusable
 //   locked                     cannot be switched off from Settings (the page itself and what it stands on, and the client's own commands)
 // Which plugins the user switched off is kept in localStorage (`plugins.off`, see boot.mjs); the Settings page changes it and applies it live.
+// A plugin's name here is also its id in the coordinator's list: a computer plugin with the same id (attachments, secrets, push) and this one are ONE row in Settings
+// and one switch turns both off. Plugins installed on the coordinator that have a web part are added at run time (boot.mjs syncRemote); their names are reserved (plugin-bundle.mjs).
 // A plugin module default-exports a function (ctx, host) or { name, apply(ctx) }, ctx being its scope of the kernel (web/kernel.mjs):
 //   ctx.require('host')     the app shell's services: api, call, esc, state, app (internals for commands) -- see app.js setup()
 //   ctx.require('plugins-manager')   list / enable / disable / reset / subscribe (boot.mjs)
@@ -26,7 +28,9 @@ export const PLUGINS = [
   { name: 'screen-home', title: 'Home screen', description: 'The list of sessions, search, the computer and folder pills and the new-chat box.', essential: true, locked: true, load: () => import('/plugins/screen-home.mjs') },
   { name: 'screen-chat', title: 'Chat screen', description: 'A conversation: messages, tool cards, approvals and questions, loading earlier messages.', essential: true, locked: true, load: () => import('/plugins/screen-chat.mjs') },
   { name: 'builtin-commands', title: 'Built-in commands', description: '/btw, /model, /effort, /clear and /new, handled by the app itself.', essential: true, locked: true, load: () => import('/plugins/builtin-commands.mjs') },
-  { name: 'extensions', title: 'Computer plugin screens', description: 'The app side of the computer\u2019s plugins: the secrets dialog, notifications.', load: () => import('/plugins/extensions.mjs') },
+  { name: 'extensions', title: 'Computer plugin screens', description: 'What the computer plugins\u2019 app sides (secrets, notifications) stand on. Off: they go too.', load: () => import('/plugins/extensions.mjs') },
+  { name: 'secrets', title: 'Secrets', description: 'The app side of the computer\u2019s secrets plugin: the dialog where you give the agent a secret, and the list of saved ones.', deps: ['extensions'], load: () => import('/plugins/ext-secrets.mjs') },
+  { name: 'push', title: 'Notifications', description: 'The app side of the computer\u2019s notifications plugin: the \ud83d\udd14 dialog that turns Web Push on for this phone.', deps: ['extensions'], load: () => import('/plugins/ext-push.mjs') },
   { name: 'slash-bar', title: 'Command suggestions', description: 'The bar of matching commands above the message box when you type a /.', deps: ['solid-ui'], load: () => import('/plugins/slash-bar.mjs') },
   { name: 'extensions-menu', title: '\ud83e\udde9 menu', description: 'The puzzle-piece button in a chat with the computer plugins\u2019 actions (secrets, notifications).', deps: ['solid-ui', 'extensions'], load: () => import('/plugins/extensions-menu.mjs') },
   { name: 'attachments', title: 'Attachments', description: 'Files the agent sends you (cards, a viewer, downloads) and the \ud83d\udcce button to send it photos.', deps: ['solid-ui', 'composer'], load: () => import('/plugins/attachments.mjs') },

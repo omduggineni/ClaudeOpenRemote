@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Plugin packages (bridge/plugin-bundle.mjs): the format's limits, the hash that covers every file, signatures, and checking a written folder.
+// Plugin packages (bridge/plugin-bundle.mjs): the format's limits, the hash that covers every file, and checking a written folder.
 //   node test/plugin-bundle.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -44,31 +44,27 @@ test('limits and encoding', () => {
 });
 
 test('the manifest: api, id, version, parts, names the bridge uses itself', () => {
-  for (const [o, re] of [[{ api: 2 }, /"api"/], [{ id: 'Hello' }, /"id"/], [{ id: '1x' }, /"id"/], [{ id: 'a'.repeat(33) }, /"id"/], [{ id: 'secrets' }, /uses itself/], [{ id: 'vault' }, /uses itself/],
-    [{ version: '1.0' }, /"version"/], [{ version: 'v1.0.0' }, /"version"/], [{ device: 'missing.mjs' }, /"device"/], [{ device: 'plugin.json' }, /"device"/], [{ device: null }, /needs "device"/]]) {
+  for (const [o, re] of [[{ api: 2 }, /"api"/], [{ id: 'Hello' }, /"id"/], [{ id: '1x' }, /"id"/], [{ id: 'a'.repeat(33) }, /"id"/], [{ id: 'secrets' }, /uses itself/], [{ id: 'vault' }, /uses itself/], [{ id: 'voice' }, /uses itself/], [{ id: 'settings' }, /uses itself/], [{ id: 'screen-home' }, /uses itself/],
+    [{ version: '1.0' }, /"version"/], [{ version: 'v1.0.0' }, /"version"/], [{ device: 'missing.mjs' }, /"device"/], [{ device: 'plugin.json' }, /"device"/], [{ device: null }, /needs "coordinator", "device" and\/or "web"/], [{ web: 'missing.mjs' }, /"web"/], [{ web: 'plugin.json' }, /"web"/]]) {
     rejects(wire(files({ 'plugin.json': manifest(o) })), re);
   }
   rejects(wire({ 'device.mjs': 'x' }), /plugin.json is missing/); rejects(wire(files({ 'plugin.json': 'nope' })), /valid JSON/); rejects(wire(files({ 'plugin.json': '[]' })), /object/);
   const both = B.decodeBundle(wire(files({ 'plugin.json': manifest({ coordinator: 'c.mjs' }), 'c.mjs': 'export const apply = () => {};' })));
-  assert.deepEqual(both.manifest.parts, { device: 'device.mjs', coordinator: 'c.mjs' });
+  assert.deepEqual(both.manifest.parts, { coordinator: 'c.mjs', device: 'device.mjs' });
+  const three = B.decodeBundle(wire(files({ 'plugin.json': manifest({ coordinator: 'c.mjs', web: 'w.mjs' }), 'c.mjs': 'x', 'w.mjs': 'export default () => {};' })));
+  assert.deepEqual(three.manifest.parts, { coordinator: 'c.mjs', device: 'device.mjs', web: 'w.mjs' });
+  assert.deepEqual(B.decodeBundle(wire({ 'plugin.json': manifest({ device: undefined, web: 'w.mjs' }), 'w.mjs': 'x' })).manifest.parts, { web: 'w.mjs' }, 'a package can be only a page part');
   assert.equal(B.decodeBundle(wire(files({ 'plugin.json': manifest({ description: 'd'.repeat(500) }) }))).manifest.description.length, 300);
 });
 
-test('summary and diff: what a person reviews', () => {
-  const a = B.summarize(B.decodeBundle(wire())), b = B.summarize(B.decodeBundle(wire(files({ 'device.mjs': '// v2\n', 'new.txt': 'n' }))));
+test('summary: the manifest, the hash, every file with its size and its own hash', () => {
+  const a = B.summarize(B.decodeBundle(wire()));
   assert.deepEqual(a.files.map((f) => f.path), ['device.mjs', 'plugin.json']); assert.ok(a.files.every((f) => /^[0-9a-f]{64}$/.test(f.sha256) && f.size > 0));
-  assert.deepEqual(B.diffSummary(a.files, b.files), { added: ['new.txt'], removed: [], changed: ['device.mjs'] });
-  assert.deepEqual(B.diffSummary(b.files, a.files), { added: [], removed: ['new.txt'], changed: ['device.mjs'] });
+  assert.equal(a.sha256, B.decodeBundle(wire()).hash);
 });
 
-test('signatures: valid, tampered hash, wrong key, garbage', () => {
-  const k = B.generateKeys(), other = B.generateKeys(), hash = B.decodeBundle(wire()).hash;
-  const s = B.signHash(hash, k.privatePem);
-  assert.equal(s.signer, k.signer); assert.equal(B.signatureState(hash, s), 'valid'); assert.equal(B.fingerprintOf(s.signer), B.fingerprintOf(k.signer)); assert.notEqual(B.fingerprintOf(k.signer), B.fingerprintOf(other.signer));
-  assert.equal(B.signatureState('0'.repeat(64), s), 'invalid', 'a signature for another hash');
-  assert.equal(B.signatureState(hash, { signer: other.signer, sig: s.sig }), 'invalid', 'a signature under another key');
-  assert.equal(B.signatureState(hash, { signer: 'AAAA', sig: 'AAAA' }), 'invalid'); assert.equal(B.signatureState(hash, { signer: 5, sig: 5 }), 'invalid');
-  assert.equal(B.signatureState(hash, {}), 'none'); assert.equal(B.signatureState(hash, null), 'none');
+test('there is nothing to sign or approve: no signature API is left', () => {
+  for (const n of ['generateKeys', 'signHash', 'verifySignature', 'signatureState', 'fingerprintOf', 'diffSummary']) assert.equal(B[n], undefined, n);
 });
 
 test('packDir reads a folder (skipping dotfiles and node_modules), extractTo writes it, verifyDir catches any change', () => {

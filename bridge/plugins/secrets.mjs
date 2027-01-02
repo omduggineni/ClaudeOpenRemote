@@ -123,9 +123,10 @@ export default function createSecretsPlugin({ runs, emit, CLAUDE, RUNS_DIR, BRID
       child.on('close', (code, sig) => { clearTimeout(t); resolve({ code: code ?? (sig ? 128 + 9 : 1), output: redactString(outp.slice(0, MAX), pats) + (cut ? '\n[output truncated]' : '') }); });
     });
   }
+  let ctlServer = null, timers = [];
   function startCtl() {
     try { fs.unlinkSync(CTL_SOCK); } catch {}
-    net.createServer((conn) => {
+    ctlServer = net.createServer((conn) => {
       let buf = ''; conn.on('error', () => {});
       const reply = (o) => { if (!conn.destroyed) conn.write(JSON.stringify(o) + '\n'); };
       conn.on('data', (d) => {
@@ -135,7 +136,8 @@ export default function createSecretsPlugin({ runs, emit, CLAUDE, RUNS_DIR, BRID
         buf = buf.slice(i + 1);
         ctlHandle(m, reply, conn).catch((e) => { console.error('ctl error', e.message); reply({ error: 'internal error' }); });
       });
-    }).listen(CTL_SOCK, () => { try { fs.chmodSync(CTL_SOCK, 0o600); } catch {} });
+    });
+    ctlServer.listen(CTL_SOCK, () => { try { fs.chmodSync(CTL_SOCK, 0o600); } catch {} });
   }
 
   return {
@@ -178,10 +180,15 @@ export default function createSecretsPlugin({ runs, emit, CLAUDE, RUNS_DIR, BRID
       secretsDelete: async (p) => ok({ ok: vault.delete(String(p.sessionId || ''), String(p.name || '')) }),
     },
     start() {
-      refreshAutoMode(); setInterval(refreshAutoMode, 10 * 60 * 1000).unref();
-      sweepTmp(); setInterval(sweepTmp, 10 * 60 * 1000).unref();
+      refreshAutoMode(); timers.push(setInterval(refreshAutoMode, 10 * 60 * 1000).unref());
+      sweepTmp(); timers.push(setInterval(sweepTmp, 10 * 60 * 1000).unref());
       startCtl();
       vault.load(); // the encrypted vault comes from the coordinator (retries until it answers)
+    },
+    stop() { // switched off from Settings: no more timers, no control socket (the agent's cr-secret helper then finds nothing to talk to)
+      for (const t of timers) clearInterval(t); timers = [];
+      try { ctlServer?.close(); } catch {} ctlServer = null; try { fs.unlinkSync(CTL_SOCK); } catch {}
+      if (vault.timer) { clearTimeout(vault.timer); vault.timer = null; }
     },
   };
 }

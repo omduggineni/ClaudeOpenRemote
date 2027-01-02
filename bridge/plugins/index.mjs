@@ -1,10 +1,10 @@
 // Device plugins: optional features that hook into the device core (device.mjs) without the core knowing what they are.
 //
 // A plugin is an ES module running in the bridge process (no sandbox: it is trusted like the bridge itself). Its default export is a
-// factory: create(ctx) -> plugin object. Which plugins load: CR_PLUGINS, comma-separated, default "attachments,secrets,push" minus whatever the owner switched off
-// with `plugins-cli.mjs disable <id>` (plugin-state.mjs); empty = none. Each entry is either a name (this folder's `<name>.mjs`) or an absolute path
-// to a module elsewhere. Loaded once per process, at import time. (Plugins installed from the coordinator's store are not listed here: the manager,
-// plugin-manager.mjs, starts them, live, from their verified files, only after the owner installed and enabled them on this machine.)
+// factory: create(ctx) -> plugin object. The built-in ones: CR_PLUGINS, comma-separated, default "attachments,secrets,push"; empty = none. Each entry is
+// either a name (this folder's `<name>.mjs`) or an absolute path to a module elsewhere. The modules are imported once per process; whether each one RUNS
+// is decided by the coordinator (Settings on the PWA, `plugins-cli.mjs` on the coordinator) and can change at run time: the device loads the factory and
+// disposes the plugin again (its `stop()` runs). Plugins installed on the coordinator arrive the same way (bridge/plugin-receiver.mjs).
 //
 // ctx (what the core gives a plugin):
 //   runs        Map chatId -> run (read it; a run has id, harness, sessionId, cwd, dir, caps (Set), pending (Map), done, write(obj))
@@ -45,10 +45,8 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as PS from '../plugin-state.mjs';
-// (which built-ins run: CR_PLUGINS when it is set, else the defaults minus those the owner switched off with `plugins-cli.mjs disable <name>`, see plugin-state.mjs)
-const off = (() => { try { return new Set(PS.readState(PS.deviceDir()).disabledBuiltins); } catch { return new Set(); } })();
-const NAMES = (process.env.CR_PLUGINS ?? PS.BUILTINS.filter((n) => !off.has(n)).join(',')).split(',').map((s) => s.trim()).filter(Boolean);
-const factories = [];
+const NAMES = (process.env.CR_PLUGINS ?? PS.BUILTINS.join(',')).split(',').map((s) => s.trim()).filter(Boolean);
+export const builtinFactories = []; // [{ id, factory }]: the id is what Settings and the coordinator's list call it
 for (const n of NAMES) {
   let spec;
   if (path.isAbsolute(n)) spec = pathToFileURL(n).href;
@@ -56,9 +54,8 @@ for (const n of NAMES) {
   else throw new Error(`CR_PLUGINS: "${n}" is neither a plugin name nor an absolute path`);
   const f = (await import(spec)).default;
   if (typeof f !== 'function') throw new Error(`CR_PLUGINS: ${n} has no default-exported factory`);
-  factories.push(f);
+  builtinFactories.push({ id: path.isAbsolute(n) ? path.basename(n).replace(/\.[^.]+$/, '') : n, factory: f });
 }
-export const pluginFactories = factories;
 
 // Deep merge for CLI settings contributed by several plugins: objects merge, arrays concatenate, anything else: last wins.
 export function mergeSettings(a, b) {

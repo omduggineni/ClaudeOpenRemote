@@ -20,7 +20,7 @@ async function open(query = '', { route, boots } = {}) {
   await page.goto(base + '/' + query); return { page, errors, ctx };
 }
 const home = async (page) => { await page.waitForSelector('.sess', { timeout: 15000 }); await page.click('.sess'); await page.waitForSelector('textarea'); await page.waitForTimeout(300); };
-const ALL = ['solid-ui', 'markdown', 'code-blocks', 'composer', 'options', 'voice', 'screen-setup', 'screen-home', 'screen-chat', 'builtin-commands', 'extensions', 'slash-bar', 'extensions-menu', 'attachments', 'chat-messages', 'settings'];
+const ALL = ['solid-ui', 'markdown', 'code-blocks', 'composer', 'options', 'voice', 'screen-setup', 'screen-home', 'screen-chat', 'builtin-commands', 'extensions', 'secrets', 'push', 'slash-bar', 'extensions-menu', 'attachments', 'chat-messages', 'settings'];
 const LOCKED = ['solid-ui', 'screen-setup', 'screen-home', 'screen-chat', 'builtin-commands', 'settings'], SAFE = ['markdown', 'composer', 'screen-setup', 'screen-home', 'screen-chat', 'builtin-commands'];
 const without = (...off) => ALL.filter((n) => !off.includes(n));
 const bar = (page) => page.$$eval('#slashbar button', (b) => b.map((x) => x.textContent));
@@ -113,17 +113,18 @@ const flip = async (page, name) => { await (await sw(page, name)).click(); await
 { const { page, errors, ctx } = await open(); await page.waitForSelector('.sess');
   await page.click('#settings'); await page.waitForSelector('.settings');
   const rows = await page.$$eval('.prow', (r) => r.map((x) => x.dataset.plugin));
-  assert.deepEqual(rows, [...ALL.filter((n) => !LOCKED.includes(n)), ...ALL.filter((n) => LOCKED.includes(n))]); ok('the Settings page lists every plugin (the always-on ones last)');
+  assert.deepEqual(rows, [...ALL.filter((n) => !LOCKED.includes(n)), 'push-key', 'vault', ...ALL.filter((n) => LOCKED.includes(n))]); ok('the Settings page lists every plugin: the app\'s, the computers\' and the coordinator\'s (the always-on ones last)');
   for (const n of ['solid-ui', 'builtin-commands', 'settings']) assert.equal(await (await sw(page, n)).isDisabled(), true, n + ' is locked');
   for (const n of ['extensions', 'slash-bar', 'extensions-menu', 'chat-messages']) assert.equal(await state(page, n), true, n + ' on by default'); ok('locked plugins cannot be switched off, the others are on');
 
   // switching off the extensions plugin also switches off what needs it (the extensions menu), live and persisted
   await flip(page, 'extensions'); assert.equal(await state(page, 'extensions'), false); assert.equal(await state(page, 'extensions-menu'), false, 'the dependent goes with it');
-  assert.deepEqual(await plugins(page), without('extensions', 'extensions-menu'));
-  assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage['plugins.off'])).sort(), ['extensions', 'extensions-menu']); ok('switching a plugin off also switches off its dependents, and it is saved');
+  assert.deepEqual(await plugins(page), without('extensions', 'extensions-menu', 'secrets', 'push'));
+  assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage['plugins.off'])).sort(), ['extensions', 'extensions-menu', 'push', 'secrets']); ok('switching a plugin off also switches off its dependents, and it is saved');
   // switching the dependent back on brings its dependency with it
   await flip(page, 'extensions-menu'); assert.equal(await state(page, 'extensions'), true); assert.equal(await state(page, 'extensions-menu'), true);
-  assert.equal(await page.evaluate(() => localStorage['plugins.off']), undefined); ok('switching a plugin on brings what it needs with it');
+  assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage['plugins.off'])).sort(), ['push', 'secrets'], 'what stood on it stays off until it is switched on itself');
+  await flip(page, 'secrets'); await flip(page, 'push'); assert.equal(await page.evaluate(() => localStorage['plugins.off']), undefined); ok('switching a plugin on brings what it needs with it');
 
   // the slash bar, on and off, through the same page
   await page.click('#set-back'); await page.waitForSelector('.sess'); await page.click('.sess'); await page.waitForSelector('textarea'); await page.waitForTimeout(300);
@@ -160,7 +161,7 @@ const flip = async (page, name) => { await (await sw(page, name)).click(); await
 
 // 16. a saved choice applies at the next start, and safe mode ignores it (and has no Settings page: it loads nothing but the essentials)
 { const { page, ctx } = await open(); await page.waitForSelector('.sess'); await page.evaluate(() => { localStorage['plugins.off'] = '["extensions","chat-messages"]'; });
-  await page.reload(); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), without('extensions', 'extensions-menu', 'chat-messages')); ok('a saved choice is applied at the next start (and dependents stay off)');
+  await page.reload(); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), without('extensions', 'extensions-menu', 'chat-messages', 'secrets', 'push')); ok('a saved choice is applied at the next start (and dependents stay off)');
   await page.goto(base + '/?safe=1'); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), SAFE); assert.ok(!(await page.$('#settings')));
   assert.equal(await page.evaluate(() => localStorage['plugins.off']), '["extensions","chat-messages"]', 'safe mode does not touch the saved choice'); ok('safe mode loads only the essentials and leaves the saved choice alone'); await ctx.close(); }
 

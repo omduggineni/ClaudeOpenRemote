@@ -72,7 +72,7 @@ test('plugin host: push-key hands the key to a connecting device; a replaced lin
   const host = await createPluginHost({ dataDir: dir, names: `push-key,${gone}`, log: quiet }); host.start();
   const calls = []; const peer = { remote: { call: async (op, params) => { calls.push([op, params]); return { status: 200, body: { ok: true } }; } } };
   host.deviceLinked({ account: 'a', device: 'd' }, peer); await sleep(50);
-  assert.equal(calls[0][0], 'link.pushKey'); assert.ok(calls[0][1].publicKey && calls[0][1].privateKey);
+  assert.equal(calls[0][0], 'link.plugins', 'the device is told which plugins to run first'); const pk = calls.find((c) => c[0] === 'link.pushKey'); assert.ok(pk && pk[1].publicKey && pk[1].privateKey);
   assert.equal(fs.statSync(path.join(dir, 'push-vapid.json')).mode & 0o777, 0o600);
   const peer2 = { remote: { call: async () => ({ status: 200, body: {} }) } };
   host.deviceLinked({ account: 'a', device: 'd' }, peer2); host.deviceGone({ account: 'a', device: 'd' }, peer);

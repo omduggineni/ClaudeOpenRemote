@@ -4,7 +4,7 @@
 // (standalone, server.mjs): there the device reaches it by a plain function call, with the identity { account: 'local', device: 'local' }.
 //
 // A plugin is an ES module running in the coordinator process (no sandbox: it is trusted like the coordinator itself). Its default export is
-// a factory: create(ctx) -> plugin object. Which plugins load: CR_COORDINATOR_PLUGINS, comma-separated, default "push-key,vault,store"; empty =
+// a factory: create(ctx) -> plugin object. Which plugins load: CR_COORDINATOR_PLUGINS, comma-separated, default "push-key,vault"; empty =
 // none. Each entry is a name (this folder's `<name>.mjs`) or an absolute path to a module elsewhere.
 //
 // ctx:
@@ -43,17 +43,17 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openDb, tx } from '../db.mjs';
 import { Context } from '../../web/kernel.mjs';
-import * as B from '../plugin-bundle.mjs';
-import { createPluginManager, controlHandlers, fail } from '../plugin-manager.mjs';
+import { createPluginManager, controlHandlers } from '../plugin-manager.mjs';
 import { serveControl } from '../plugin-control.mjs';
-import { createDirSource, storeDirs } from '../store-dirs.mjs';
+import { storeDirs } from '../store-dirs.mjs';
+import { BUILTIN_CATALOG } from '../plugin-catalog.mjs';
 
-const ok = (body) => ({ status: 200, body });
 const NAME_RE = /^[a-z][a-z0-9-]*$/;
 const UNKNOWN = { status: 404, body: { error: 'unknown op' } };
+const ok = (body) => ({ status: 200, body });
 
-// `admin`: also serve the owner's control socket (<dataDir>/plugins.sock, for `plugins-cli.mjs --coordinator`); the coordinator's own processes pass true.
-export async function createPluginHost({ dataDir, log = console.log, names = (process.env.CR_COORDINATOR_PLUGINS ?? 'push-key,vault,store'), admin = false } = {}) {
+// `admin`: also serve the owner's control socket (<dataDir>/plugins.sock, for `plugins-cli.mjs`); the coordinator's own processes pass true.
+export async function createPluginHost({ dataDir, log = console.log, names = (process.env.CR_COORDINATOR_PLUGINS ?? 'push-key,vault'), admin = false } = {}) {
   const list = Array.isArray(names) ? names : String(names).split(',').map((s) => s.trim()).filter(Boolean);
   const kernel = new Context(), linkOps = kernel.registry('link-ops'), userOps = kernel.registry('ops');
   kernel._s.log = (...a) => log(a.join(' '));
@@ -105,32 +105,54 @@ export async function createPluginHost({ dataDir, log = console.log, names = (pr
   }
   function unload(name) { const h = handles.get(name); if (!h) return false; h.dispose(); handles.delete(name); const i = plugins.findIndex((p) => p.name === name); if (i >= 0) plugins.splice(i, 1); return true; }
 
+  // The manager (plugin-manager.mjs): what is installed on this coordinator and what is switched on. The built-ins of this side are started from `list`
+  // (unless switched off) and can be started and stopped again live; a computer's built-ins and the packages are handed to the computers below.
+  const sources = storeDirs();
+  const mods = new Map(); // built-in name -> how to attach it again
+  let manager = null;
+  const loader = { async load({ id, manifest, dir, config, dataDir: pdata, late }) {
+    const mod = await import(pathToFileURL(path.join(dir, manifest.parts.coordinator)).href);
+    return attach(mod, id, `plugin package ${id}`, { config, dataDir: pdata, started: late }, id);
+  } };
+  const builtins = {
+    list: BUILTIN_CATALOG,
+    loaded: (id) => handles.has(id),
+    async apply(id, on) {
+      const m = mods.get(id); if (!m) return;
+      if (on && !handles.has(id)) await attach(m.mod, m.modName, m.label);
+      else if (!on) unload(id);
+    },
+  };
+  manager = createPluginManager({ dir: path.join(dataDir, 'plugins'), sources, loader, builtins, isStarted: () => started, log, onChange: () => pushPlugins() });
+
   for (const n of list) {
     let spec;
     if (path.isAbsolute(n)) spec = pathToFileURL(n).href;
     else if (NAME_RE.test(n) && n !== 'index') spec = `./${n}.mjs`;
     else throw new Error(`CR_COORDINATOR_PLUGINS: "${n}" is neither a plugin name nor an absolute path`);
-    const mod = await import(new URL(spec, import.meta.url).href);
-    await attach(mod, NAME_RE.test(n) ? n : path.basename(n, '.mjs'), `CR_COORDINATOR_PLUGINS: ${n}`);
+    const mod = await import(new URL(spec, import.meta.url).href), modName = NAME_RE.test(n) ? n : path.basename(n, '.mjs'), label = `CR_COORDINATOR_PLUGINS: ${n}`;
+    mods.set(modName, { mod, modName, label });
+    if (!manager.isOff(modName)) await attach(mod, modName, label);
   }
-
-  // Plugins the OPERATOR installed from the store folders (store/, CR_STORE_DIR) with `plugins-cli.mjs --coordinator`: the same manager as on a device
-  // (plugin-manager.mjs). A package a device published is never offered here: this process sees every account's data, so only what its operator
-  // put on disk can be installed into it.
-  const dirSource = createDirSource({ dirs: storeDirs(), log });
-  const source = {
-    async list() { return { packages: [...dirSource.scan().values()].map((x) => ({ ...B.summarize(x.d), signer: x.env ? B.fingerprintOf(x.env.signer) : null, signature: x.env ? 'valid' : 'none', at: x.at, by: x.by, source: 'directory' })) }; },
-    async fetch(sha) { const x = dirSource.scan().get(sha); if (!x) throw fail(404, 'no such package in the store folders'); return { sha256: sha, files: x.wire.files, ...(x.env || {}) }; },
-    async publish() { throw fail(400, 'the coordinator installs from its store folders: put the package in store/ (or CR_STORE_DIR) on this machine'); },
-    async unpublish() { throw fail(400, 'remove the package\'s folder from the store folders instead'); },
-  };
-  const builtinNames = plugins.map((p) => p.name);
-  const loader = { async load({ id, manifest, dir, config, dataDir: pdata, late }) {
-    const mod = await import(pathToFileURL(path.join(dir, manifest.parts.coordinator)).href);
-    return attach(mod, id, `store package ${id}`, { config, dataDir: pdata, started: late }, id);
-  } };
-  const manager = createPluginManager({ dir: path.join(dataDir, 'plugins'), role: 'coordinator', source, loader, builtins: { all: builtinNames, loaded: () => builtinNames.filter((n) => handles.has(n)) }, isStarted: () => started, log });
   await manager.startup(); // (installed packages that are switched on are running before the first connection)
+
+  // ---- delivery: a computer is told what to run (over its link, or by a function call when it shares this process) whenever it connects and whenever
+  // something changes; it asks back for the files it does not have (`plugins.fetch`). The PWA asks for the list and for the code of a web part.
+  let localDevice = null;
+  const tell = async (send) => { try { const r = await send(manager.deviceSet()); if (r && r.status && r.status !== 200 && r.status !== 404) log(`plugins: a computer refused its plugin list (${r.status} ${r.body?.error || ''})`); } catch {} };
+  function pushPlugins() {
+    const jobs = [...live.values()].map((peer) => tell((set) => peer.remote.call('link.plugins', set)));
+    if (localDevice) jobs.push(tell((set) => localDevice(set)));
+    return Promise.all(jobs);
+  }
+  const publicRow = ({ config, at, sha256, ...r }) => r; // (the operator's config for a plugin is not for the PWA)
+  kernel.plugin((ctx) => {
+    ctx.name = 'plugin manager';
+    ctx.add('link-ops', 'plugins.fetch', async (p) => { try { return ok(manager.files(p?.sha256)); } catch (e) { return { status: e.status || 500, body: { error: e.status ? e.message : 'internal error' } }; } });
+    ctx.add('ops', 'plugins.list', async () => ok({ plugins: manager.list().map(publicRow), web: manager.webSet() }));
+    ctx.add('ops', 'plugins.set', async (p) => { try { return ok(publicRow(await manager.set({ id: p?.id, enabled: p?.enabled }))); } catch (e) { return { status: e.status || 500, body: { error: e.status ? e.message : 'internal error' } }; } });
+    ctx.add('ops', 'plugins.web', async (p) => { try { return ok(manager.webSource(p?.id)); } catch (e) { return { status: e.status || 500, body: { error: e.status ? e.message : 'internal error' } }; } });
+  });
   const run = async (fn, params, who, name) => { try { return await fn(params ?? {}, who); } catch (e) { log(`coordinator plugin op ${name} failed: ${e.message}`); return { status: 500, body: { error: 'plugin error' } }; } };
 
   return {
@@ -143,12 +165,15 @@ export async function createPluginHost({ dataDir, log = console.log, names = (pr
     },
     // (waits for a socket that is still being opened, so a close right after start() cannot leave it listening)
     close: async () => { manager.stopAll(); await adminUp; await adminServer?.close(); adminServer = null; adminUp = null; },
-    // Switch a plugin off at run time: its ops, listeners and services go away. (It is not loaded again until the process restarts.)
+    // Switch a plugin off at run time: its ops, listeners and services go away. (manager.set brings a built-in back.)
     unload,
+    // The computer that shares this process (standalone): `apply(set)` gets the same list a linked computer is sent over its link.
+    attachLocalDevice(apply) { localDevice = apply; return pushPlugins(); },
     // ---- a device's link (coordinator.mjs)
     // peer: the createPeer() object of the link. Returns the handler to give createPeer for the calls the device makes.
     deviceLinked({ account, device }, peer) {
       live.set(k(account, device), peer);
+      tell((set) => peer.remote.call('link.plugins', set)); // (older computers answer 404: they have no plugin delivery)
       kernel.notify('device/link', { account, device, call: (op, params) => callDevice(account, device, op, params) });
     },
     deviceGone({ account, device }, peer) {

@@ -1,25 +1,26 @@
 #!/usr/bin/env node
-// Plugins from the coordinator's store, end to end, with a real coordinator process and a real device process: the owner installs and switches
-// plugins on with the CLI on the device; the coordinator can offer packages but cannot install, enable or change anything.
+// Plugins installed on the coordinator, end to end, with a real coordinator process and a real device process (and a standalone server for the
+// in-process path): the operator installs a package on the coordinator with its CLI; the coordinator runs its coordinator part, sends its device part to
+// the computer (live) and offers its web part to the PWA; every plugin can be switched on and off from the PWA's side (op plugins.set) and the parts go
+// away live; installing is the operator's alone.
 //   node test/plugin-install.mjs
-import test from 'node:test';
+import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { WebSocket as WS } from 'ws';
-import { fixtures, federated, WORK, BRIDGE, H, sleep } from './lib.mjs';
+import { fixtures, federated, server, WORK, BRIDGE, H, sleep } from './lib.mjs';
 import { connect } from '../web/rpc.mjs';
-import * as B from '../bridge/plugin-bundle.mjs';
 
 const fx = fixtures();
 const STORE_DIR = path.join(WORK, 'store-dir'); fs.mkdirSync(STORE_DIR, { recursive: true });
-process.env.CR_STORE_DIR = STORE_DIR;            // the coordinator serves these folders as packages
-const KEY = B.generateKeys(), FP = B.fingerprintOf(KEY.signer);
+process.env.CR_STORE_DIR = STORE_DIR;            // the coordinator installs from these folders
 
 // ---- the packages
 const HELLO = (ver) => ({
-  'plugin.json': JSON.stringify({ id: 'hello', version: ver, api: 1, description: 'says hello', device: 'device.mjs' }),
+  'plugin.json': JSON.stringify({ id: 'hello', version: ver, api: 1, description: 'says hello', coordinator: 'coordinator.mjs', device: 'device.mjs', web: 'web.mjs' }),
+  'coordinator.mjs': `export default ({ config, dataDir, started }) => ({ name: 'hello', ops: { 'hello.ping': async () => ({ status: 200, body: { pong: '${ver}', config, started } }) } });\n`,
   'device.mjs': `import fs from 'node:fs'; import path from 'node:path';
 export default ({ config, dataDir }) => ({
   name: 'hello',
@@ -29,202 +30,178 @@ export default ({ config, dataDir }) => ({
   start() { fs.writeFileSync(path.join(dataDir, 'started'), '${ver}'); },
   stop() { fs.writeFileSync(path.join(dataDir, 'stopped'), '${ver}'); },
 });\n`,
+  'web.mjs': `export default (ctx) => { ctx.add('commands', 'hello-web', { description: 'hello from the page', run() {} }); };\n`,
 });
-const SECOND = { 'plugin.json': JSON.stringify({ id: 'second', version: '1.0.0', api: 1, description: 'a native plugin', device: 'device.mjs' }),
+const SECOND = { 'plugin.json': JSON.stringify({ id: 'second', version: '1.0.0', api: 1, description: 'a native device plugin', device: 'device.mjs' }),
   'device.mjs': `export function apply(ctx, api) { ctx.add('ops', 'second', async () => ({ status: 200, body: { native: true, started: api.started } })); }\n` };
-const writeDir = (f, name, sig) => { const d = path.join(STORE_DIR, name); fs.mkdirSync(d, { recursive: true }); for (const [n, c] of Object.entries(f)) fs.writeFileSync(path.join(d, n), c); if (sig) fs.writeFileSync(path.join(d, '.signature'), JSON.stringify(sig)); };
-const hashOf = (f) => B.decodeBundle({ files: Object.fromEntries(Object.entries(f).map(([k, v]) => [k, Buffer.from(v).toString('base64')])) }).hash;
-writeDir(HELLO('1.0.0'), 'hello', B.signHash(hashOf(HELLO('1.0.0')), KEY.privatePem)); // signed by KEY
-writeDir(SECOND, 'second');                                                             // unsigned
-const SHA_HELLO = hashOf(HELLO('1.0.0')), SHA_SECOND = hashOf(SECOND);
+const writeDir = (f, name) => { const d = path.join(STORE_DIR, name); fs.rmSync(d, { recursive: true, force: true }); fs.mkdirSync(d, { recursive: true }); for (const [n, c] of Object.entries(f)) fs.writeFileSync(path.join(d, n), c); };
+writeDir(HELLO('1.0.0'), 'hello'); writeDir(SECOND, 'second');
 
-const srv = federated('pi', 7987, fx);
-const STATE = () => path.join(srv.dirs.crhome, '.claude-remote', 'plugins', 'state.json');
-const SOCK = () => path.join(srv.dirs.crhome, '.claude-remote', 'plugins.sock');
-const readState = () => JSON.parse(fs.readFileSync(STATE(), 'utf8'));
 const CLI = path.join(BRIDGE, 'plugins-cli.mjs');
-const cli = (args, { env = {} } = {}) => { const r = spawnSync(process.execPath, [CLI, ...args], { env: { ...process.env, CR_HOME: srv.dirs.crhome, ...env }, encoding: 'utf8', input: '', timeout: 60000 }); return { code: r.status, out: r.stdout + r.stderr }; };
-const ok = (args) => { const r = cli(args); assert.equal(r.code, 0, `${args.join(' ')} -> ${r.out}`); return r.out; };
-const refused = (args, re) => { const r = cli(args); assert.notEqual(r.code, 0, `${args.join(' ')} should fail: ${r.out}`); assert.match(r.out, re); return r.out; };
-const wsUser = () => connect({ url: srv.base.replace(/^http/, 'ws') + '/ws', token: 'test', WebSocketImpl: WS });
-const userCall = async (op, params = {}) => { const c = wsUser(); try { return await c.remote.call(op, params); } finally { c.close(); } };
-const status = () => { const o = ok(['status']); return o; };
-const running = (id) => new RegExp(`${id}\\s+\\S+\\s+running`).test(cli(['status']).out);
+const wsUser = (srv) => connect({ url: srv.base.replace(/^http/, 'ws') + '/ws', token: 'test', WebSocketImpl: WS, insecure: !srv.base.startsWith('https') });
+const call = async (srv, op, params = {}) => { const c = wsUser(srv); try { return await c.remote.call(op, params); } finally { c.close(); } };
+const until = async (fn, what, ms = 15000) => { const t0 = Date.now(); for (;;) { let v; try { v = await fn(); } catch {} if (v) return v; if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`); await sleep(100); } };
 
-test.before(async () => { await srv.start(); });
-test.after(async () => { await srv.stop(); });
+// One set of checks for both ways of running: two processes (a link between them) and one process (a function call).
+function suite(label, srv, dataDir, devPlugins, crhome) {
+  const cli = (args) => { const r = spawnSync(process.execPath, [CLI, '--data-dir', dataDir, ...args], { env: { ...process.env, CR_HOME: crhome }, encoding: 'utf8', input: '', timeout: 60000 }); return { code: r.status, out: r.stdout + r.stderr }; };
+  const ok = (args) => { const r = cli(args); assert.equal(r.code, 0, `${args.join(' ')} -> ${r.out}`); return r.out; };
+  const refused = (args, re) => { const r = cli(args); assert.notEqual(r.code, 0, `${args.join(' ')} should fail: ${r.out}`); assert.match(r.out, re); };
+  const hello = (p) => call(srv, 'hello', p);
+  const list = async () => (await call(srv, 'plugins.list')).body;
+  const row = async (id) => (await list()).plugins.find((p) => p.id === id);
+  const set = (id, enabled) => call(srv, 'plugins.set', { id, enabled });
+  const gone = async (op) => (await call(srv, op)).status === 404;
 
-test('a device with nothing installed: remote plugins off, the socket is private, the store is not even listed', async () => {
-  const s = ok(['status']);
-  assert.match(s, /remote plugins off/); assert.match(s, /secrets\s+on/); assert.match(s, /push\s+on/); assert.match(s, /Installed from the store: none/);
-  assert.equal(fs.statSync(SOCK()).mode & 0o777, 0o600, 'the socket is the owner\'s only'); assert.equal(fs.statSync(path.dirname(SOCK())).mode & 0o777, 0o700);
-  assert.equal(fs.existsSync(STATE()), false, 'no state is written until something changes');
-  refused(['available'], /remote plugins are off/); refused(['show', 'hello'], /remote plugins are off/); refused(['install', 'hello', '--sha256', SHA_HELLO, '--allow-unsigned'], /remote plugins are off/);
-  assert.equal((await userCall('hello')).status, 404, 'and the op does not exist');
-});
+  it(`${label}: nothing installed: the built-ins are listed with their parts; the operator's socket is private`, async () => {
+    const l = await list(); assert.deepEqual(l.web, []);
+    const by = Object.fromEntries(l.plugins.map((p) => [p.id, p]));
+    assert.deepEqual(Object.keys(by).sort(), ['attachments', 'push', 'push-key', 'secrets', 'vault']);
+    assert.deepEqual(by.secrets.parts, { coordinator: false, device: true, web: true }); assert.deepEqual(by.vault.parts, { coordinator: true, device: false, web: false });
+    assert.ok(l.plugins.every((p) => p.enabled && p.config === undefined && p.sha256 === undefined), 'everything is on; the operator\'s config and hashes are not sent to the PWA');
+    assert.equal(fs.statSync(path.join(dataDir, 'plugins.sock')).mode & 0o777, 0o600);
+    assert.match(ok(['status']), /secrets\s+built-in\s+on\s+device\+web/);
+    assert.match(ok(['available']), /hello\s+1\.0\.0.*coordinator\+device\+web/);
+    assert.equal((await hello()).status, 404);
+  });
 
-test('remote on: the store is listed; an install needs the approved hash (no terminal here, so it must be passed)', async () => {
-  ok(['remote', 'on']); assert.equal(readState().allowRemote, true);
-  const a = ok(['available']); assert.match(a, /hello\s+1\.0\.0.*signed/); assert.match(a, /second\s+1\.0\.0.*unsigned/);
-  const sh = ok(['show', 'hello']); assert.match(sh, new RegExp(SHA_HELLO)); assert.match(sh, new RegExp(`signed by key ${FP}.*NOT trusted`)); assert.match(sh, /device\.mjs/);
-  assert.match(ok(['show', 'hello', 'device.mjs']), /export default/, 'the source can be read before deciding');
-  refused(['install', 'hello'], /No terminal.*--sha256/);                                                  // no approval possible
-  refused(['install', 'hello', '--sha256', '0'.repeat(64)], /not the 0{64} you approved/);                   // a hash other than the one offered
-  refused(['install', 'hello', '--sha256', SHA_HELLO], /not signed by a key you trust|--allow-unsigned/);   // the right hash, but a signer not trusted yet
-  assert.equal(fs.existsSync(path.join(srv.dirs.crhome, '.claude-remote', 'plugins', 'cache')), false, 'nothing was written by the refusals');
-  assert.deepEqual(Object.keys(readState().installed), []);
-});
+  it(`${label}: install on the coordinator: its coordinator part runs, its device part reaches the computer live, its web part is offered to the PWA`, async () => {
+    assert.match(ok(['install', 'hello']), /Installed hello 1\.0\.0 \(coordinator\+device\+web\)\. It is on\./);
+    const r = await until(async () => { const x = await hello({ who: 'om' }); return x.status === 200 && x; }, 'the device part to arrive');
+    assert.deepEqual(r.body, { v: '1.0.0', hi: 'om', greeting: null });
+    assert.equal((await call(srv, 'info')).body.hello, '1.0.0', 'its info field is merged in');
+    const cmds = await call(srv, 'commands', { detail: true }); assert.ok(cmds.body.plugin.includes('greet'));
+    assert.equal(fs.readFileSync(path.join(devPlugins, 'data', 'hello', 'started'), 'utf8'), '1.0.0', 'start() ran on the computer');
+    assert.equal((await call(srv, 'hello.ping')).body.pong, '1.0.0', 'the coordinator part answers ops on the coordinator');
+    const w = (await list()).web; assert.equal(w.length, 1); assert.deepEqual([w[0].id, w[0].version, w[0].enabled], ['hello', '1.0.0', true]);
+    const src = await call(srv, 'plugins.web', { id: 'hello' }); assert.equal(src.status, 200); assert.match(src.body.source, /hello-web/);
+    assert.deepEqual((await row('hello')).parts, { coordinator: true, device: true, web: true });
+    assert.ok(fs.existsSync(path.join(devPlugins, 'cache', w[0].sha256, 'device.mjs')), 'the computer cached what the coordinator sent');
+    assert.equal(fs.existsSync(path.join(devPlugins, 'cache', w[0].sha256, 'web.mjs')), true, '(the whole package is sent; only the parts run)');
+    assert.equal(fs.existsSync(path.join(devPlugins, 'state.json')), false, 'a computer keeps no state of its own about what to run (no approvals)');
+  });
 
-test('trust the signing key: the install of the approved hash goes through; installing does not start it', async () => {
-  refused(['trust', 'nope'], /64 hex/); ok(['trust', FP, 'test key']);
-  assert.match(ok(['install', 'hello', '--sha256', SHA_HELLO]), /Installed hello 1\.0\.0\. It is not running/);
-  const st = readState().installed.hello; assert.deepEqual([st.sha256, st.enabled, st.signer], [SHA_HELLO, false, FP]);
-  assert.equal((await userCall('hello')).status, 404, 'not running: the op is not there');
-  assert.ok(fs.existsSync(path.join(srv.dirs.crhome, '.claude-remote', 'plugins', 'cache', SHA_HELLO, 'device.mjs')));
-});
+  it(`${label}: the switch for a plugin turns all its parts off, live, and on again (op plugins.set, what Settings calls)`, async () => {
+    const a = await set('hello', false); assert.equal(a.status, 200); assert.equal(a.body.enabled, false);
+    await until(() => hello().then((x) => x.status === 404), 'the device part to stop');
+    assert.equal(await gone('hello.ping'), true, 'the coordinator part stopped'); assert.equal((await call(srv, 'plugins.web', { id: 'hello' })).status, 404, 'no web code for an off plugin');
+    assert.equal((await list()).web[0].enabled, false, 'the PWA is told it is off');
+    assert.equal((await call(srv, 'info')).body.hello, undefined);
+    assert.equal(fs.readFileSync(path.join(devPlugins, 'data', 'hello', 'stopped'), 'utf8'), '1.0.0', 'stop() ran on the computer');
+    assert.equal((await set('hello', true)).body.enabled, true);
+    await until(() => hello().then((x) => x.status === 200), 'the device part to start again'); assert.equal((await call(srv, 'hello.ping')).status, 200);
+    assert.equal((await row('hello')).loaded, true);
+  });
 
-test('enable is live (no restart): op, command and info field appear; disable removes them and runs stop()', async () => {
-  const data = path.join(srv.dirs.crhome, '.claude-remote', 'plugins', 'data', 'hello');
-  assert.match(ok(['enable', 'hello']), /hello is running/);
-  assert.equal(fs.readFileSync(path.join(data, 'started'), 'utf8'), '1.0.0', 'start() ran');
-  const r = await userCall('hello', { who: 'om' }); assert.deepEqual([r.status, r.body], [200, { v: '1.0.0', hi: 'om', greeting: null }]);
-  assert.equal((await userCall('info')).body.hello, '1.0.0', 'the plugin\'s info field is merged in');
-  const cmds = await userCall('commands', { detail: true }); assert.ok(cmds.body.names.includes('greet') && cmds.body.plugin.includes('greet'));
-  assert.equal((await userCall('command', { name: 'greet' })).body.note, 'hello from the plugin 1.0.0');
-  assert.match(ok(['disable', 'hello']), /hello is off/);
-  assert.equal((await userCall('hello')).status, 404); assert.equal((await userCall('info')).body.hello, undefined); assert.equal(fs.readFileSync(path.join(data, 'stopped'), 'utf8'), '1.0.0', 'stop() ran');
-  ok(['config', 'hello', '{"greeting":"hi"}']); ok(['enable', 'hello']);
-  assert.equal((await userCall('hello')).body.greeting, 'hi', 'the plugin got its config');
-});
+  it(`${label}: the computer's built-ins switch off and on live too (secrets, push, attachments), and the coordinator's (push-key, vault)`, async () => {
+    assert.equal((await call(srv, 'info')).body.secrets, true);
+    assert.equal((await set('secrets', false)).status, 200);
+    await until(async () => (await call(srv, 'info')).body.secrets === undefined, 'secrets to stop'); assert.equal((await call(srv, 'secrets', { sessionId: 'x' })).status, 404, 'its ops are gone');
+    assert.equal((await row('secrets')).enabled, false); assert.equal((await call(srv, 'info')).body.attachments !== undefined, true, 'the others still run');
+    await set('secrets', true); await until(async () => (await call(srv, 'info')).body.secrets === true, 'secrets to start again');
+    assert.equal((await set('attachments', false)).status, 200); await until(async () => (await call(srv, 'info')).body.attachments === undefined, 'attachments to stop'); await set('attachments', true); await until(async () => (await call(srv, 'info')).body.attachments !== undefined, 'attachments');
+    assert.equal((await set('push', false)).status, 200); await until(async () => (await call(srv, 'pushTest', {})).status === 404, 'push to stop'); await set('push', true); await until(async () => (await call(srv, 'pushTest', {})).status !== 404, 'push');
+    assert.equal((await row('vault')).loaded, true); await set('vault', false); assert.deepEqual([(await row('vault')).enabled, (await row('vault')).loaded], [false, false]); await set('vault', true); assert.equal((await row('vault')).loaded, true);
+    await set('push-key', false); assert.equal((await row('push-key')).loaded, false); await set('push-key', true); assert.equal((await row('push-key')).loaded, true);
+    assert.match(ok(['status']), /secrets\s+built-in\s+on/);
+  });
 
-test('a restart with the coordinator DOWN still starts what was installed and enabled, from the verified cache', async () => {
-  await srv.stopCoordinator(); await srv.stopDevice(); srv.startDevice();
-  for (let i = 0; i < 50 && !running('hello'); i++) await sleep(200);
-  assert.equal(running('hello'), true, cli(['status']).out);
-  assert.match(cli(['show', 'hello']).out, /disconnected|not connected/, 'asking the store itself fails clearly while it is down, it does not hang');
-  await srv.startCoordinator(); await srv.ready();
-  assert.equal((await userCall('hello')).body.greeting, 'hi');
-});
-
-test('an unsigned package needs the acknowledgement; a native (apply) plugin sees started=false when it loads at start-up and true when enabled live', async () => {
-  refused(['install', 'second', '--sha256', SHA_SECOND], /not signed by a key you trust|--allow-unsigned/);
-  assert.match(ok(['install', 'second', '--sha256', SHA_SECOND, '--allow-unsigned', '--enable']), /Installed second 1\.0\.0 and running/);
-  assert.deepEqual((await userCall('second')).body, { native: true, started: true }, 'enabled on a running device: it is told the device already started');
-  await srv.restartDevice(); assert.equal(running('second'), true);
-  assert.deepEqual((await userCall('second')).body, { native: true, started: false }, 'loaded before the device\'s start event');
-});
-
-test('a changed file in the cache is refused at start-up (and said so); the device and the other plugins are unaffected; reinstalling repairs it', async () => {
-  await srv.stopDevice();
-  fs.appendFileSync(path.join(srv.dirs.crhome, '.claude-remote', 'plugins', 'cache', SHA_HELLO, 'device.mjs'), '\n// added behind the owner\'s back\n');
-  srv.startDevice(); await srv.ready();
-  const s = cli(['status']).out; assert.match(s, /hello\s+1\.0\.0\s+ON but FAILED/); assert.match(s, /do not match the approved hash/); assert.equal(running('second'), true, s);
-  assert.equal((await userCall('hello')).status, 404, 'the tampered code did not run');
-  assert.equal((await userCall('info')).status, 200, 'the device itself is fine');
-  ok(['install', 'hello', '--sha256', SHA_HELLO]); assert.equal(running('hello'), true, 'repaired, and running again because it is still switched on');
-  assert.equal((await userCall('hello')).status, 200);
-});
-
-test('publishing from the device: a new version is offered, never applied by itself; updating swaps it live and needs approval again', async () => {
-  const src = path.join(WORK, 'pkg-hello-v2'); fs.rmSync(src, { recursive: true, force: true }); fs.mkdirSync(src, { recursive: true });
-  for (const [n, c] of Object.entries(HELLO('1.1.0'))) fs.writeFileSync(path.join(src, n), c);
-  const SHA2 = hashOf(HELLO('1.1.0'));
-  refused(['publish', src], /No publisher key/);                       // signing is the default: without a key, say so
-  const pk = ok(['keygen']); const PUBFP = pk.match(/[0-9a-f]{64}/)[0]; assert.equal(fs.statSync(path.join(srv.dirs.crhome, '.claude-remote', 'publisher.key')).mode & 0o777, 0o600);
-  assert.match(ok(['pack', src]), new RegExp(SHA2));
-  assert.match(ok(['publish', src]), new RegExp(`Published: hello 1\\.1\\.0\\nsha256 ${SHA2}\\nsigned by ${PUBFP}`));
-  assert.match(ok(['publish', src]), /Already in the store/, 'the same bytes again');
-  assert.equal((await userCall('hello')).body.v, '1.0.0', 'still the approved version');
-  assert.match(ok(['available']), /hello\s+1\.1\.0/); assert.match(ok(['show', 'hello']), /changes from the installed version: changed device\.mjs, plugin\.json/);
-  refused(['update', 'hello', '--sha256', SHA2], /not signed by a key you trust|--allow-unsigned/);   // signed by a key this device has not trusted
-  assert.match(ok(['update', 'hello', '--sha256', SHA2, '--allow-unsigned']), /Updated hello 1\.0\.0 -> 1\.1\.0 and running/);
-  assert.equal((await userCall('hello')).body.v, '1.1.0', 'swapped live');
-  assert.deepEqual(fs.readdirSync(path.join(srv.dirs.crhome, '.claude-remote', 'plugins', 'cache')).sort(), [SHA_SECOND, SHA2].sort(), 'the old files are gone');
-  refused(['update', 'hello'], /Already on the latest/);
-  // the store keeps what was published across a coordinator restart
-  await srv.stopCoordinator(); await srv.startCoordinator(); await srv.ready(60000);
-  for (let i = 0; i < 50; i++) { if (/1\.1\.0/.test(cli(['available']).out)) break; await sleep(200); }
-  assert.match(ok(['available']), /hello\s+1\.1\.0\s+installed/);
-  // removing it from the store does not touch an installed copy
-  ok(['unpublish', SHA2]); assert.doesNotMatch(ok(['available']), /1\.1\.0\s+installed/); assert.equal((await userCall('hello')).body.v, '1.1.0');
-});
-
-test('the coordinator and the PWA cannot install, enable, trust or change anything: no such ops, and the state does not move', async () => {
-  const before = fs.readFileSync(STATE(), 'utf8'), cacheBefore = fs.readdirSync(path.join(srv.dirs.crhome, '.claude-remote', 'plugins', 'cache')).sort().join();
-  const c = wsUser();
-  try {
-    for (const op of ['available', 'inspect', 'read', 'install', 'enable', 'disable', 'remove', 'config', 'trust', 'untrust', 'remote', 'publish', 'unpublish', 'plugins', 'plugins.install', 'plugins.enable', 'store.install', 'store.enable', 'store.fetch', 'store.publish', 'store.remove']) {
-      for (const params of [{}, { id: 'hello', sha256: SHA_SECOND, on: true, fingerprint: FP, ack: { untrusted: true }, files: {} }]) {
-        const r = await c.remote.call(op, params); assert.equal(r.status, 404, `${op} ${JSON.stringify(params).slice(0, 40)} -> ${r.status} ${JSON.stringify(r.body).slice(0, 80)}`);
-      }
+  it(`${label}: the PWA can switch plugins but cannot install, remove or configure them, nor call the coordinator's internal ops`, async () => {
+    const before = fs.readFileSync(path.join(dataDir, 'plugins', 'state.json'), 'utf8');
+    for (const op of ['plugins.install', 'plugins.remove', 'plugins.config', 'plugins.available', 'plugins.status', 'plugins.fetch', 'link.plugins', 'install', 'enable', 'disable', 'remove', 'config', 'store.publish', 'store.list']) {
+      for (const params of [{}, { id: 'hello', dir: '/tmp', sha256: 'a'.repeat(64), enabled: false, files: {} }]) assert.equal((await call(srv, op, params)).status, 404, `${op} must not exist for a user`);
     }
-    const s = await c.remote.call('status', {}); assert.equal(s.body.plugins, undefined, '`status` is the session status, not the plugins\'');
-    assert.equal((await c.remote.call('store.list', {})).status, 200, 'the PWA can read the store (display only)');
-  } finally { c.close(); }
-  // the HTTP routes know none of these either
-  for (const p of ['/api/plugins', '/api/plugins/install', '/api/store', '/api/install', '/api/enable']) assert.ok([404].includes((await fetch(srv.base + p, { method: 'POST', headers: H, body: '{}' })).status), p);
-  assert.equal(fs.readFileSync(STATE(), 'utf8'), before, 'state.json is byte for byte the same');
-  assert.equal(fs.readdirSync(path.join(srv.dirs.crhome, '.claude-remote', 'plugins', 'cache')).sort().join(), cacheBefore);
-  assert.equal(fs.existsSync(path.join(srv.dirs.crhome, '.claude-remote', 'plugins', 'cache', SHA_SECOND)), true);
+    assert.equal((await call(srv, 'plugins.set', { id: 'nope', enabled: true })).status, 404);
+    assert.equal((await call(srv, 'plugins.set', { id: 'hello' })).status, 400); assert.equal((await call(srv, 'plugins.set', { enabled: true })).status, 400);
+    assert.equal((await call(srv, 'plugins.web', { id: 'secrets' })).status, 404, 'a built-in has no web code to send');
+    for (const p of ['/api/plugins', '/api/plugins/install', '/api/plugins.set']) assert.equal((await fetch(srv.base + p, { method: 'POST', headers: H, body: '{}' })).status, 404, p);
+    assert.equal(fs.readFileSync(path.join(dataDir, 'plugins', 'state.json'), 'utf8'), before, 'nothing changed');
+  });
+
+  it(`${label}: an update is swapped in live on the computer; config restarts the plugin with the new settings; the old files go`, async () => {
+    const v1 = (await list()).web[0].sha256;
+    writeDir(HELLO('1.1.0'), 'hello'); await sleep(50);
+    assert.match(ok(['install', 'hello']), /Updated hello 1\.0\.0 -> 1\.1\.0/);
+    await until(async () => (await hello()).body?.v === '1.1.0', 'the new version on the computer');
+    assert.equal((await call(srv, 'hello.ping')).body.pong, '1.1.0'); assert.equal(fs.readFileSync(path.join(devPlugins, 'data', 'hello', 'stopped'), 'utf8'), '1.0.0', 'the old one was stopped');
+    await until(() => !fs.existsSync(path.join(devPlugins, 'cache', v1)), 'the old files to go');
+    ok(['config', 'hello', '{"greeting":"hi"}']);
+    await until(async () => (await hello()).body?.greeting === 'hi', 'the config to reach the device'); assert.deepEqual((await call(srv, 'hello.ping')).body.config, { greeting: 'hi' });
+    assert.equal(JSON.stringify(await list()).includes('greeting'), false, 'the config is not shown to the PWA');
+  });
+
+  it(`${label}: a native device plugin (apply) and remove`, async () => {
+    ok(['install', 'second']); const r = await until(async () => { const x = await call(srv, 'second'); return x.status === 200 && x; }, 'second');
+    assert.deepEqual(r.body, { native: true, started: true }, 'told the device had already started');
+    assert.deepEqual((await list()).web.map((w) => w.id), ['hello'], 'no web part: not offered to the PWA');
+    assert.match(ok(['remove', 'second']), /Removed second/); await until(async () => (await call(srv, 'second')).status === 404, 'second to stop');
+    refused(['remove', 'second'], /not installed/); refused(['install', 'nope'], /no package "nope"/); refused(['install', '--dir', '/nonexistent'], /./);
+    refused(['install', '--dir', 'relative/path'], /./);
+  });
+}
+
+// ---------------------------------------------------------------- two processes
+describe('coordinator + computer as two processes', () => {
+  const srv = federated('pi', 7987, fx), dataDir = path.join(WORK, 'data-pi'), crhome = srv.dirs.crhome, devPlugins = path.join(crhome, '.claude-remote', 'plugins');
+  before(async () => { await srv.start(); });
+  suite('linked', srv, dataDir, devPlugins, crhome);
+
+  it('linked: with the coordinator DOWN a restarted computer still runs what it was last told, from its cache; when the coordinator is back it is told again', async () => {
+    const cli = (args) => spawnSync(process.execPath, [CLI, '--data-dir', dataDir, ...args], { env: { ...process.env, CR_HOME: crhome }, encoding: 'utf8', input: '' });
+    await srv.stopCoordinator(); await srv.stopDevice(); srv.startDevice();
+    // (no coordinator: the computer cannot be reached through it, so look at its own files and log)
+    await until(() => /plugins: started hello 1\.1\.0/.test(fs.readFileSync(path.join(WORK, 'pi-dev.log'), 'utf8')), 'the computer to start hello from its cache');
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(devPlugins, 'synced.json'), 'utf8')).packages.map((p) => p.id), ['hello']);
+    await srv.startCoordinator(); await srv.ready(60000);
+    assert.equal((await until(async () => { const x = await call(srv, 'hello'); return x.status === 200 && x; }, 'hello after the coordinator came back')).body.v, '1.1.0');
+    // the operator changes things while the computer is away: it catches up when it reconnects
+    await srv.stopDevice(); assert.equal(cli(['disable', 'hello']).status, 0); srv.startDevice(); await srv.ready();
+    await until(async () => (await call(srv, 'hello')).status === 404, 'the disable to reach the reconnected computer');
+    assert.equal(cli(['enable', 'hello']).status, 0); await until(async () => (await call(srv, 'hello')).status === 200, 'enable');
+  });
+
+  it('linked: files changed on the coordinator\'s disk are never run or sent; a coordinator part that never finishes loading is given up on', { timeout: 120000 }, async () => {
+    const cli = (args) => spawnSync(process.execPath, [CLI, '--data-dir', dataDir, ...args], { env: { ...process.env, CR_HOME: crhome }, encoding: 'utf8', input: '' });
+    const sha = (await call(srv, 'plugins.list')).body.web[0].sha256;
+    await srv.stopCoordinator();
+    fs.appendFileSync(path.join(dataDir, 'plugins', 'cache', sha, 'coordinator.mjs'), '\n// changed on disk\n');
+    await srv.startCoordinator(); await srv.ready(60000);
+    const s = cli(['status']).stdout; assert.match(s, /hello\s+1\.1\.0\s+ON but FAILED/); assert.match(s, /do not match the installed hash/);
+    await until(async () => (await call(srv, 'hello')).status === 404, 'the computer to stop running code that no longer matches');
+    assert.equal((await call(srv, 'plugins.web', { id: 'hello' })).status, 409, 'and the PWA is not sent it');
+    assert.equal((await call(srv, 'info')).status, 200, 'everything else works');
+    // reinstalling repairs it
+    assert.equal(cli(['install', 'hello']).status, 0); await until(async () => (await call(srv, 'hello')).status === 200, 'hello repaired');
+    // a coordinator part that never finishes loading
+    writeDir({ 'plugin.json': JSON.stringify({ id: 'stuck', version: '1.0.0', api: 1, description: 'never finishes loading', coordinator: 'c.mjs' }), 'c.mjs': 'await new Promise(() => {});\nexport default () => ({ name: "stuck" });\n' }, 'stuck');
+    await srv.stopCoordinator(); const wasTimeout = process.env.CR_PLUGIN_LOAD_TIMEOUT_MS; process.env.CR_PLUGIN_LOAD_TIMEOUT_MS = '1500';
+    try { await srv.startCoordinator(); await srv.ready(60000);
+      const i = cli(['install', 'stuck']); assert.equal(i.status, 0, i.stdout + i.stderr); assert.match(i.stdout, /did not start|did not finish starting/);
+      assert.equal((await call(srv, 'info')).status, 200); assert.match(cli(['status']).stdout, /stuck\s+1\.0\.0\s+ON but FAILED/);
+      const t = Date.now(); assert.equal(cli(['disable', 'stuck']).status, 0); assert.ok(Date.now() - t < 10000); assert.equal(cli(['remove', 'stuck']).status, 0);
+    } finally { if (wasTimeout === undefined) delete process.env.CR_PLUGIN_LOAD_TIMEOUT_MS; else process.env.CR_PLUGIN_LOAD_TIMEOUT_MS = wasTimeout; }
+  });
+
+  it('linked: the operator can manage the coordinator\'s files with it stopped (status, disable, enable, remove)', async () => {
+    const cli = (args) => spawnSync(process.execPath, [CLI, '--data-dir', dataDir, ...args], { env: { ...process.env, CR_HOME: crhome }, encoding: 'utf8', input: '' });
+    await srv.stopCoordinator();
+    let r = cli(['disable', 'hello']); assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stderr, /coordinator is not running/);
+    r = cli(['install', 'hello']); assert.notEqual(r.status, 0); assert.match(r.stderr, /needs it/);
+    assert.match(cli(['status']).stdout, /hello\s+1\.1\.0\s+off/);
+    await srv.startCoordinator(); await srv.ready(60000);
+    await until(async () => (await call(srv, 'hello')).status === 404, 'hello stays off after the restart'); assert.equal(cli(['enable', 'hello']).status, 0);
+    await until(async () => (await call(srv, 'hello')).status === 200, 'enabled');
+  });
+  after(async () => { await srv.stop(); });
 });
 
-test('built-in plugins can be switched off by the owner (applies at the next start); CR_PLUGINS, when set, wins', async () => {
-  assert.match(ok(['disable', 'push']), /push is disabled; it takes effect at the next restart/);
-  assert.deepEqual(readState().disabledBuiltins, ['push']); assert.match(ok(['status']), /push\s+off\s+\(stops at the next restart\)/);
-  await srv.restartDevice(); assert.match(ok(['status']), /push\s+off\s*\n/); assert.match(ok(['status']), /secrets\s+on/);
-  ok(['enable', 'push']); await srv.restartDevice(); assert.match(ok(['status']), /push\s+on\s*\n/);
-  // CR_PLUGINS in the device's environment decides the built-ins whatever the state says, and the CLI says so
-  await srv.stopDevice(); srv.startDevice({ CR_PLUGINS: 'secrets' }); await srv.ready();
-  const env = ok(['status']); assert.match(env, /CR_PLUGINS is set/); assert.match(env, /push\s+on\s+\(starts at the next restart\)/, 'on in the state, but not what runs');
-  await srv.restartDevice();
-});
-
-test('remove stops it and deletes its files; a stopped device can still be managed locally', async () => {
-  assert.match(ok(['remove', 'second']), /Removed second \(its data folder is kept/); assert.equal((await userCall('second')).status, 404);
-  assert.equal(fs.existsSync(path.join(srv.dirs.crhome, '.claude-remote', 'plugins', 'cache', SHA_SECOND)), false);
-  refused(['remove', 'second'], /not installed/);
-  await srv.stopDevice();
-  const o = ok(['disable', 'hello']); assert.match(o, /device process is not running/); assert.equal(readState().installed.hello.enabled, false);
-  refused(['available'], /process is not running/); refused(['install', 'hello', '--sha256', SHA_HELLO, '--allow-unsigned'], /process is not running/);
-  srv.startDevice(); await srv.ready(); assert.equal((await userCall('hello')).status, 404, 'it was switched off while the device was down, so it stays off');
-});
-
-test('a plugin whose module never finishes loading does not keep the computer from coming up: it is given up on, said so, and the owner can switch it off', { timeout: 120000 }, async () => {
-  const STUCK = { 'plugin.json': JSON.stringify({ id: 'stuck', version: '1.0.0', api: 1, description: 'never finishes loading', device: 'device.mjs' }), 'device.mjs': 'await new Promise(() => {});\nexport default () => ({ name: "stuck" });\n' };
-  writeDir(STUCK, 'stuck'); const SHA_STUCK = hashOf(STUCK); await sleep(2300);   // (the coordinator re-reads its store folders every 2 s)
-  const SHORT = { CR_PLUGIN_LOAD_TIMEOUT_MS: '1500' };
-  await srv.stopDevice(); srv.startDevice(SHORT); await srv.ready(); ok(['remote', 'on']);
-  const i = ok(['install', 'stuck', '--sha256', SHA_STUCK, '--allow-unsigned', '--enable']); assert.match(i, /on, but it did not start/); assert.match(i, /did not finish starting/);
-  // restart the device with it switched on: the device still comes up, promptly, and the rest works
-  await srv.stopDevice(); const t0 = Date.now(); srv.startDevice(SHORT); await srv.ready();
-  assert.ok(Date.now() - t0 < 30000, `the device took ${Date.now() - t0} ms to come up`);
-  assert.match(ok(['status']), /stuck\s+1\.0\.0\s+ON but FAILED\s+sha256 [0-9a-f]{12}…\s+unsigned\s+error: it did not finish starting/);
-  assert.equal((await userCall('info')).status, 200, 'the device answers');
-  const t1 = Date.now(); assert.match(ok(['disable', 'stuck']), /stuck is off/); assert.ok(Date.now() - t1 < 10000, 'switching it off is not queued behind the stuck load');
-  assert.match(ok(['remove', 'stuck']), /Removed stuck/);
-  await srv.stopDevice(); srv.startDevice(); await srv.ready();   // (back to the normal settings for the tests after this one)
-});
-
-// A terminal for the CLI: python's pty module runs it with a real tty and types one answer each time a "[y/N]" prompt appears.
-const PTY = `import os, pty, sys, select
-cmd, answers = sys.argv[1:], os.environ.get('ANSWERS', '').split('|')
-pid, fd = pty.fork()
-if pid == 0: os.execvp(cmd[0], cmd)
-out, sent = b'', 0
-while True:
-    r, _, _ = select.select([fd], [], [], 20)
-    if not r: break
-    try: d = os.read(fd, 4096)
-    except OSError: break
-    if not d: break
-    out += d
-    while sent < len(answers) and out.count(b'[y/N]') > sent:
-        os.write(fd, (answers[sent] + '\\n').encode()); sent += 1
-os.waitpid(pid, 0); sys.stdout.buffer.write(out)`;
-const hasPython = spawnSync('python3', ['-c', 'import pty'], { stdio: 'ignore' }).status === 0;
-test('interactive approval on a terminal: the prompt shows the package; "n" installs nothing, "y" installs exactly what was shown', { skip: !hasPython && 'needs python3 for a pty' }, async () => {
-  const run = (answers) => spawnSync('python3', ['-c', PTY, process.execPath, CLI, 'install', 'second'], { env: { ...process.env, CR_HOME: srv.dirs.crhome, ANSWERS: answers }, encoding: 'utf8', timeout: 90000 }).stdout;
-  let o = run('n'); assert.match(o, /sha256\s+[0-9a-f]{64}/); assert.match(o, /Install exactly this package\?/); assert.match(o, /Not installed/); assert.equal('second' in readState().installed, false);
-  o = run('y|n'); assert.match(o, /NOT signed\. Install it anyway\?/); assert.match(o, /Not installed/); assert.equal('second' in readState().installed, false, 'approving the hash is not enough for an unsigned package');
-  o = run('y|y'); assert.match(o, /Installed second 1\.0\.0/); assert.equal(readState().installed.second.sha256, SHA_SECOND);
+// ---------------------------------------------------------------- one process (no link: the coordinator half calls the device directly)
+describe('standalone: coordinator and computer in one process', () => {
+  const fx2 = { ...fx }, dataDir = path.join(WORK, 'data-solo');
+  const srv = server('server.mjs', 'solo', 7988, fx2, { CR_DATA_DIR: dataDir, CR_STORE_DIR: STORE_DIR, CR_PLUGINS: 'attachments,secrets,push' });
+  const crhome = srv.dirs.crhome, devPlugins = path.join(crhome, '.claude-remote', 'plugins');
+  before(async () => { writeDir(HELLO('1.0.0'), 'hello'); writeDir(SECOND, 'second'); await srv.start(); });
+  // (the standalone server answers the same ops over the same WebSocket)
+  suite('standalone', srv, dataDir, devPlugins, crhome);
+  after(async () => { await srv.stop(); });
 });
