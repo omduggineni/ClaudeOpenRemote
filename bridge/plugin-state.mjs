@@ -17,7 +17,7 @@ import { ID_RE } from './plugin-bundle.mjs';
 export const homeDir = () => path.join(process.env.CR_HOME || os.homedir(), '.claude-remote');
 export const deviceDir = () => path.join(homeDir(), 'plugins');
 export const deviceSock = () => path.join(homeDir(), 'plugins.sock');
-export const BUILTINS = ['secrets', 'push'];   // the device's built-in plugins (bridge/plugins/*.mjs), all on by default
+export const BUILTINS = ['attachments', 'secrets', 'push'];   // the device's built-in plugins (bridge/plugins/*.mjs), all on by default
 
 const HEX64 = /^[0-9a-f]{64}$/;
 export const emptyState = () => ({ v: 1, allowRemote: false, trusted: {}, disabledBuiltins: [], installed: {} });

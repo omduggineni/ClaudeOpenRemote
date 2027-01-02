@@ -9,8 +9,9 @@ export default function settings(ctx) {
   const mgr = ctx.require('plugins-manager');
 
   function Page(p) { // p: { close }
-    const [rows, setRows] = createSignal(mgr.list()), [busy, setBusy] = createSignal(null), [note, setNote] = createSignal('');
-    onCleanup(mgr.subscribe(() => setRows(mgr.list())));
+    const sorted = () => { const l = mgr.list(); return [...l.filter((r) => !r.locked), ...l.filter((r) => r.locked)]; }; // always-on plugins last
+    const [rows, setRows] = createSignal(sorted()), [busy, setBusy] = createSignal(null), [note, setNote] = createSignal('');
+    onCleanup(mgr.subscribe(() => setRows(sorted())));
     const onKey = (e) => { if (e.key === 'Escape') p.close(); };
     document.addEventListener('keydown', onKey); onCleanup(() => document.removeEventListener('keydown', onKey));
     const toggle = async (r) => {
@@ -18,7 +19,7 @@ export default function settings(ctx) {
       try {
         const ok = r.enabled ? await mgr.disable(r.name) : await mgr.enable(r.name);
         if (!ok) setNote(`${r.title} cannot be changed${mgr.safe ? ' in safe mode' : ''}.`);
-      } finally { setBusy(null); setRows(mgr.list()); }
+      } finally { setBusy(null); setRows(sorted()); }
     };
     const status = (r) => (mgr.safe ? (r.essential ? 'On (safe mode)' : 'Off (safe mode)')
       : r.error && r.enabled ? `Failed to load: ${r.error}` : r.locked ? 'Always on' : r.loaded ? 'On' : r.enabled ? 'Starting\u2026'
@@ -35,7 +36,7 @@ export default function settings(ctx) {
             title=${() => needsOff(r()) ? `Turning this on also turns on ${needsOff(r())}` : ''} onClick=${() => toggle(r())}><i></i></button>
         </div>`}<//>
         <${Show} when=${note}><div class="note" id="set-note">${note}</div><//>
-        <div class="acts" style="margin-top:18px"><button class="deny" id="set-reset" disabled=${() => mgr.safe || busy() !== null} onClick=${async () => { setBusy('*'); try { await mgr.reset(); } finally { setBusy(null); setRows(mgr.list()); } }}>Reset to defaults</button></div>
+        <div class="acts" style="margin-top:18px"><button class="deny" id="set-reset" disabled=${() => mgr.safe || busy() !== null} onClick=${async () => { setBusy('*'); try { await mgr.reset(); } finally { setBusy(null); setRows(sorted()); } }}>Reset to defaults</button></div>
         <div class="note">Changes apply immediately. If the app ever fails to start, open it with <code>/?safe=1</code> (it does this by itself after three failed starts).</div>
       </div>
     </div>`;

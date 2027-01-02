@@ -20,7 +20,7 @@ export const VERSION_RE = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.-]{1,20})?$/
 const PATH_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/;
 const EXT_RE = /\.(mjs|json|md|txt)$/;
 // Names the bridge itself uses: a package must not pretend to be one of them.
-export const RESERVED = new Set(['secrets', 'push', 'push-key', 'vault', 'store', 'index', 'plugins', 'core']);
+export const RESERVED = new Set(['attachments', 'secrets', 'push', 'push-key', 'vault', 'store', 'index', 'plugins', 'core']);
 
 const bad = (m) => Object.assign(new Error(`package: ${m}`), { code: 'BAD_PACKAGE' });
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
