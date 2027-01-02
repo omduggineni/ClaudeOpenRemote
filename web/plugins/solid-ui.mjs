@@ -21,7 +21,8 @@ export default function solidUI(ctx) {
     const off = p.entry.mount(d, p.props); onCleanup(() => { try { off?.(); } catch (e) { console.error('slot entry cleanup failed', e); } });
     return d;
   };
-  const Entry = (p) => (p.entry.component ? html`<${Dynamic} component=${p.entry.component} ...${p.props}/>` : html`<${Mounted} entry=${p.entry} props=${p.props}/>`);
+  // (solid-js/html calls a zero-argument function given as a prop, as a reactive accessor, so a `() => html...` component would reach Dynamic as its result and draw nothing: wrap it in a function that takes props)
+  const Entry = (p) => (p.entry.component ? html`<${Dynamic} component=${(props) => p.entry.component(props)} ...${p.props}/>` : html`<${Mounted} entry=${p.entry} props=${p.props}/>`);
   function mountSlot(name, el, props = {}, scope = ctx) {
     if (!el) return () => {};
     const reg = ctx.registry(`slot:${name}`);

@@ -25,7 +25,7 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
 
 // 1. normal boot: every plugin loaded, no errors
 { const { page, errors, ctx } = await open(); await home(page);
-  assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'slash-bar', 'extensions-menu']); assert.deepEqual(errors, []); ok('all plugins load in their scopes, no errors');
+  assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'slash-bar', 'extensions-menu', 'chat-messages', 'settings']); assert.deepEqual(errors, []); ok('all plugins load in their scopes, no errors');
   assert.equal(await page.evaluate(() => localStorage.bootTries), undefined); ok('the boot counter is cleared once the first screen is up');
 
   // 2. a plugin added at run time: a client command + it shows in the slash bar and runs
@@ -37,10 +37,10 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
   assert.ok(!(await bar(page)).includes('/greet')); ok('disposing the plugin removes the command again');
 
   // 4. switching a UI plugin off live: the 🧩 button goes away, the slash bar keeps working
-  assert.ok(await page.$('#exts')); await page.evaluate(() => window.pinwheel.inject('pluginHandles').get('extensions-menu').dispose());
+  assert.ok(await page.$('#exts')); await page.evaluate(() => window.pinwheel.inject('plugins-manager').disable('extensions-menu'));
   await page.waitForTimeout(150); assert.ok(!(await page.$('#exts')) && !(await page.$('.xmenu'))); ok('unloading extensions-menu removes the button from the live screen');
   await page.fill('textarea', '/'); await page.waitForTimeout(200); assert.ok((await bar(page)).length > 5); ok('the slash bar is unaffected');
-  await page.evaluate(() => window.pinwheel.inject('pluginHandles').get('slash-bar').dispose()); await page.waitForTimeout(150);
+  await page.evaluate(() => window.pinwheel.inject('plugins-manager').disable('slash-bar')); await page.waitForTimeout(150);
   assert.deepEqual(await bar(page), []); ok('unloading slash-bar empties its slot');
   await ctx.close(); }
 
@@ -57,7 +57,7 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
 
 // 7. a plugin that fails to load is skipped; everything else works
 { const { page, errors, ctx } = await open('', { route: (p) => p.route('**/plugins/slash-bar.mjs', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: 'export default (ctx) => { throw new Error("broken on purpose"); };' })) });
-  await home(page); assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'extensions-menu']);
+  await home(page); assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'extensions-menu', 'chat-messages', 'settings']);
   assert.ok(errors.some((e) => /slash-bar failed to load/.test(e) || /broken on purpose/.test(e))); assert.ok(await page.$('#exts'));
   await page.fill('textarea', 'perm please'); await page.click('#send'); await page.waitForSelector('.perm .allow'); await page.click('.perm .allow'); await page.waitForFunction(() => document.body.innerText.includes('listed'));
   ok('a broken plugin is skipped and logged; the rest of the app works'); await ctx.close(); }
@@ -102,6 +102,63 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
   await page.fill('textarea', '/hello om'); await page.click('#send'); await page.waitForFunction(() => document.querySelector('.msgs')?.innerText.includes('hello om from the computer'), null, { timeout: 10000 });
   const runs = await (await page.request.get(base + '/api/runs', { headers: { authorization: 'Bearer test' } })).json(); assert.equal(runs.length, 0, 'no agent run was started');
   ok('a device plugin command runs on the computer through op `command` and its answer shows in the chat'); await ctx.close(); }
+
+// 14. the Settings page (gear on the home screen) enables and disables plugins live; the choice survives a reload. This drives everything through the UI.
+const sw = (page, name) => page.$(`.prow[data-plugin="${name}"] button.switch`);
+const state = async (page, name) => (await (await sw(page, name)).getAttribute('aria-checked')) === 'true';
+const flip = async (page, name) => { await (await sw(page, name)).click(); await page.waitForTimeout(400); };
+{ const { page, errors, ctx } = await open(); await page.waitForSelector('.sess');
+  await page.click('#settings'); await page.waitForSelector('.settings');
+  const rows = await page.$$eval('.prow', (r) => r.map((x) => x.dataset.plugin));
+  assert.deepEqual(rows, ['solid-ui', 'builtin-commands', 'extensions', 'slash-bar', 'extensions-menu', 'chat-messages', 'settings']); ok('the Settings page lists every plugin');
+  for (const n of ['solid-ui', 'builtin-commands', 'settings']) assert.equal(await (await sw(page, n)).isDisabled(), true, n + ' is locked');
+  for (const n of ['extensions', 'slash-bar', 'extensions-menu', 'chat-messages']) assert.equal(await state(page, n), true, n + ' on by default'); ok('locked plugins cannot be switched off, the others are on');
+
+  // switching off the extensions plugin also switches off what needs it (the extensions menu), live and persisted
+  await flip(page, 'extensions'); assert.equal(await state(page, 'extensions'), false); assert.equal(await state(page, 'extensions-menu'), false, 'the dependent goes with it');
+  assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'slash-bar', 'chat-messages', 'settings']);
+  assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage['plugins.off'])).sort(), ['extensions', 'extensions-menu']); ok('switching a plugin off also switches off its dependents, and it is saved');
+  // switching the dependent back on brings its dependency with it
+  await flip(page, 'extensions-menu'); assert.equal(await state(page, 'extensions'), true); assert.equal(await state(page, 'extensions-menu'), true);
+  assert.equal(await page.evaluate(() => localStorage['plugins.off']), undefined); ok('switching a plugin on brings what it needs with it');
+
+  // the slash bar, on and off, through the same page
+  await page.click('#set-back'); await page.waitForSelector('.sess'); await page.click('.sess'); await page.waitForSelector('textarea'); await page.waitForTimeout(300);
+  await page.fill('textarea', '/'); await page.waitForTimeout(200); assert.ok((await bar(page)).length > 5); await page.click('#back'); await page.waitForSelector('.sess');
+  await page.click('#settings'); await page.waitForSelector('.settings'); await flip(page, 'slash-bar');
+  await page.click('#set-back'); await page.click('.sess'); await page.waitForSelector('textarea'); await page.waitForTimeout(300);
+  await page.fill('textarea', '/'); await page.waitForTimeout(200); assert.deepEqual(await bar(page), []); ok('a plugin switched off in Settings is really gone from the next screen');
+
+  // survives a reload, and Reset puts everything back
+  await page.reload(); await page.waitForSelector('.sess'); assert.ok(!(await plugins(page)).includes('slash-bar')); ok('the choice survives a reload');
+  await page.click('#settings'); await page.waitForSelector('.settings'); assert.equal(await state(page, 'slash-bar'), false);
+  await page.click('#set-reset'); await page.waitForTimeout(500); assert.equal(await state(page, 'slash-bar'), true); assert.equal(await page.evaluate(() => localStorage['plugins.off']), undefined);
+  assert.ok((await plugins(page)).includes('slash-bar')); ok('Reset to defaults turns everything back on'); assert.deepEqual(errors, []); await ctx.close(); }
+
+// 15. chat-messages (the Solid message list), switched on and off from Settings: with it on only changed messages are redrawn
+{ const { page, errors, ctx } = await open(); await page.waitForSelector('.sess');
+  await page.click('.sess:has-text("hello there")'); await page.waitForSelector('.msgs .part'); await page.waitForTimeout(300);
+  assert.ok((await page.$$('.msgs .part')).length > 3); ok('with chat-messages on, the chat is drawn as parts');
+  // an update redraws only what changed: a node tagged before a new message is the same node after it
+  await page.evaluate(() => { document.querySelector('.msgs .part:nth-child(2)').__tag = 'kept'; });
+  await page.fill('textarea', 'hello again'); await page.click('#send'); await page.waitForFunction(() => document.querySelector('.msgs')?.innerText.includes('hello again')); await page.waitForTimeout(600);
+  assert.equal(await page.evaluate(() => document.querySelector('.msgs .part:nth-child(2)')?.__tag), 'kept'); ok('an existing message keeps its DOM node when a new message arrives');
+  await page.click('#back'); await page.waitForSelector('.sess'); await page.click('#settings'); await page.waitForSelector('.settings'); await flip(page, 'chat-messages');
+  await page.click('#set-back'); await page.waitForSelector('.sess'); await page.click('.sess:has-text("hello there")'); await page.waitForSelector('.msgs details.tool'); await page.waitForTimeout(300);
+  assert.ok(!(await page.$('.msgs .part'))); ok('switched off in Settings, the classic drawing takes over');
+  await page.evaluate(() => { document.querySelector('.msgs > *:nth-child(2)').__tag = 'kept'; });
+  await page.fill('textarea', 'hello third'); await page.click('#send'); await page.waitForFunction(() => document.querySelector('.msgs')?.innerText.includes('hello third')); await page.waitForTimeout(600);
+  assert.equal(await page.evaluate(() => document.querySelector('.msgs > *:nth-child(2)')?.__tag), undefined); ok('the classic drawing rebuilds every message on an update (what chat-messages avoids)');
+  // switching it on while the chat is open redraws the open chat at once
+  await page.evaluate(() => window.pinwheel.inject('plugins-manager').enable('chat-messages')); await page.waitForSelector('.msgs .part', { timeout: 5000 }); ok('switching chat-messages on while a chat is open redraws it live');
+  await page.evaluate(() => window.pinwheel.inject('plugins-manager').disable('chat-messages')); await page.waitForFunction(() => !document.querySelector('.msgs .part') && document.querySelector('.msgs')?.innerText.includes('hello third'), null, { timeout: 5000 });
+  ok('and switching it off redraws the chat classically without losing any message'); assert.deepEqual(errors, []); await ctx.close(); }
+
+// 16. a saved choice applies at the next start, and safe mode ignores it (and has no Settings page: it loads nothing but the essentials)
+{ const { page, ctx } = await open(); await page.waitForSelector('.sess'); await page.evaluate(() => { localStorage['plugins.off'] = '["extensions","chat-messages"]'; });
+  await page.reload(); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'slash-bar', 'settings']); ok('a saved choice is applied at the next start (and dependents stay off)');
+  await page.goto(base + '/?safe=1'); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), ['builtin-commands']); assert.ok(!(await page.$('#settings')));
+  assert.equal(await page.evaluate(() => localStorage['plugins.off']), '["extensions","chat-messages"]', 'safe mode does not touch the saved choice'); ok('safe mode loads only the essentials and leaves the saved choice alone'); await ctx.close(); }
 
 // 13. the service worker's offline list only names files that exist, and covers every module the boot needs
 { const sw = fs.readFileSync(path.join(WEB, 'sw.js'), 'utf8'), list = JSON.parse(sw.match(/const SHELL = (\[[^\]]*\])/)[1].replace(/'/g, '"'));

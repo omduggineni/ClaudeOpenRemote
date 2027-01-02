@@ -419,7 +419,7 @@ function buildHome() {
   const draft = document.getElementById('prompt')?.value || '';
   setView(`<div class="screen">
     <div class="header"><button class="circle" id="refresh" title="Refresh"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg></button>
-      <div class="pillbar">${S.searching ? `<input id="q" placeholder="Search sessions and chats" value="${esc(S.query)}">` : `<button class="ic" id="srch" aria-label="Search"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></button>`}<button class="dots" id="menu" aria-label="${S.searching ? 'Close search' : 'Sign out'}">${S.searching ? '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>' : '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>'}</button></div></div>
+      <div class="pillbar">${S.searching ? '' : '<span class="chat-actions" id="home-actions"></span>'}${S.searching ? `<input id="q" placeholder="Search sessions and chats" value="${esc(S.query)}">` : `<button class="ic" id="srch" aria-label="Search"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></button>`}<button class="dots" id="menu" aria-label="${S.searching ? 'Close search' : 'Sign out'}">${S.searching ? '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>' : '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>'}</button></div></div>
     <div class="scroll"><h1>Code</h1>
       <div class="label" id="sesslabel">${sessLabel()}</div>
       <div id="sessions">${sessionsHTML()}</div>
@@ -428,6 +428,7 @@ function buildHome() {
   document.getElementById('refresh').onclick = refresh;
   const srch = document.getElementById('srch'); if (srch) srch.onclick = () => { S.searching = true; buildHome(); document.getElementById('q').focus(); };
   const q = document.getElementById('q'); if (q) q.oninput = (e) => onSearchInput(e.target.value);
+  mountSlot('home-actions', document.getElementById('home-actions'), {});
   document.getElementById('menu').onclick = () => { if (S.searching) { S.searching = false; S.query = ''; S.hits = null; buildHome(); } else if (confirm('Sign out and forget token?')) { fetch('/auth/logout', { method: 'POST', headers: { authorization: `Bearer ${S.token}` } }).catch(() => {}); delete LS.token; S.token = ''; render(); } };
   wireSessions();
   wireComposer('prompt', (t) => openChat(null, S.folder, t));
@@ -496,18 +497,22 @@ function customHTML(m, c) {
   const fn = reg.get(m.r === 't' ? `tool:${m.name}` : `msg:${m.r}`); if (!fn) return undefined;
   try { const h = fn(m, { esc, md, open: c.open.has(m.id), chat: c }); return typeof h === 'string' ? h : undefined; } catch (e) { console.error('renderer failed', e); return undefined; }
 }
-function msgsHTML() {
+// The message list in three parts: the "load earlier" button, one HTML string per message, and what follows (approval cards, questions, spinner, error).
+// Classic rendering joins them into #msgs; a `chat-view` plugin (plugins/chat-messages.mjs) instead redraws only the parts whose string changed.
+function msgsParts() {
   const c = S.chat; c.open ||= new Set();
-  const msgs = c.msgs.map((m) => customHTML(m, c) ?? (m.r === 'u' ? `<div class="u">${m.imgs?.length ? `<div class="uimgs">${m.imgs.map((u) => `<img src="${u}" alt="">`).join('')}</div>` : m.nimg ? `<div class="note">🖼 ${m.nimg} image${m.nimg > 1 ? 's' : ''}</div>` : ''}${esc(m.t)}</div>` : m.r === 'a' ? `<div class="a">${md(m.t)}</div>`
+  const items = c.msgs.map((m) => customHTML(m, c) ?? (m.r === 'u' ? `<div class="u">${m.imgs?.length ? `<div class="uimgs">${m.imgs.map((u) => `<img src="${u}" alt="">`).join('')}</div>` : m.nimg ? `<div class="note">🖼 ${m.nimg} image${m.nimg > 1 ? 's' : ''}</div>` : ''}${esc(m.t)}</div>` : m.r === 'a' ? `<div class="a">${md(m.t)}</div>`
     : m.r === 'c' ? `<div class="divider"><span>${esc(m.t)}</span></div>` : m.r === 's' ? `<div class="note">${esc(m.t)}</div>`
     : m.r === 'b' ? `<div class="btw"><div class="bq"><b>/btw</b> ${esc(m.q)}<button class="bx" data-x="${c.msgs.indexOf(m)}" aria-label="Dismiss">✕</button></div>${m.loading ? '<div class="spin">●●●</div>' : `<div class="${m.err ? 'err-t' : 'a'}">${md(m.a || '')}</div>`}</div>`
-    : toolHTML(m, c.open.has(m.id)))).join('');
+    : toolHTML(m, c.open.has(m.id))));
   const qs = (c.questions || []).map(questionHTML).join('');
   const perms = c.pending.map((p) => `<div class="perm" data-rid="${esc(p.requestId)}"><h3>Allow ${esc(p.tool)}?</h3>${p.description ? `<div style="color:var(--sec);margin-bottom:6px">${esc(p.description)}</div>` : ''}<code>${esc(p.detail)}</code>
     <div class="acts"><button class="allow" data-a="1">Allow</button>${p.canRemember ? '<button data-a="1" data-r="1">Always allow</button>' : ''}<button class="deny" data-a="0">Deny</button></div></div>`).join('');
   const older = c.histStart > 0 ? `<button class="older" id="older">${c.loadingOlder ? 'Loading earlier messages…' : 'Load earlier messages'}</button>` : '';
-  return `${older}${msgs}${perms}${qs}${c.running && !c.pending.length && !c.questions?.length ? `<div class="spin">${c.status ? esc(c.status) + ' ' : ''}●●●</div>` : ''}${c.error ? `<div class="err-t">${esc(c.error)}</div>` : ''}`;
+  return { older, items, rest: `${perms}${qs}${c.running && !c.pending.length && !c.questions?.length ? `<div class="spin">${c.status ? esc(c.status) + ' ' : ''}●●●</div>` : ''}${c.error ? `<div class="err-t">${esc(c.error)}</div>` : ''}` };
 }
+
+const msgsHTML = () => { const p = msgsParts(); return p.older + p.items.join('') + p.rest; };
 
 // Build the chat screen once; afterwards only the message list is updated so the input box keeps its text, focus and keyboard.
 function renderChat(keepScroll) { return document.getElementById('msgs') ? updateMsgs(keepScroll) : buildChat(); }
@@ -530,7 +535,8 @@ function updateMsgs(keepScroll) {
   const c = S.chat, m = document.getElementById('msgs');
   const stick = m.scrollHeight - m.scrollTop - m.clientHeight < 80;
   const top = m.scrollTop;
-  m.innerHTML = msgsHTML();
+  const view = kernel?.inject('chat-view'); // a plugin may draw the list (and redraw only what changed)
+  if (view) view.update(m, msgsParts(), viewScope); else m.innerHTML = msgsHTML();
   m.scrollTop = stick || !keepScroll ? m.scrollHeight : top;
   wireQuestions(m);
   const ob = document.getElementById('older'); if (ob) ob.onclick = () => { c.histErr = false; loadOlder(); };
@@ -776,6 +782,7 @@ export function setup(k) {
   kernel = k;
   const refreshOpts = () => { const o = document.getElementById('opts'); if (o) o.innerHTML = optsLabel(); };
   const newConversation = (c) => { c.sessionId = null; c.msgs = []; c.pending = []; c.error = null; c.lastSeq = 0; c.reqId = null; renderChat(); };
+  kernel.on('service/chat-view', () => { if (S.chat && document.getElementById('msgs')) updateMsgs(true); }); // a chat on screen switches to / from the plugin's drawing at once
   kernel.provide('host', { api, call: extCall, esc, state: () => ({ chat: S.chat, dev: S.dev, devices: S.devices }),
     app: { S, curH, modelsOf, modelOf, modelKey, save, EFFORTS, refreshOpts, btw, newConversation } });
 }

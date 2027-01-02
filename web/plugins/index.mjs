@@ -1,15 +1,25 @@
-// The PWA's plugin list, loaded by boot.mjs in this order. `essential` ones also load in safe mode (?safe=1, or automatically after 3 boots
-// that never reached the first screen): everything else is switched off there, so a broken plugin can never leave the app unusable.
+// The PWA's plugin list, loaded by boot.mjs in this order (a plugin's `deps` must come before it). Each entry:
+//   name, title, description   shown on the Settings page
+//   load()                     dynamic import of the module
+//   deps: [names]              plugins it needs: turning one off turns its dependents off, turning one on turns its deps on
+//   essential                  also loads in safe mode (?safe=1, or automatically after 3 boots that never reached the first screen);
+//                              everything else is off there, so a broken plugin can never make the app unusable
+//   locked                     cannot be switched off from Settings (the page itself and what it stands on, and the client's own commands)
+// Which plugins the user switched off is kept in localStorage (`plugins.off`, see boot.mjs); the Settings page changes it and applies it live.
 // A plugin module default-exports a function (ctx, host) or { name, apply(ctx) }, ctx being its scope of the kernel (web/kernel.mjs):
 //   ctx.require('host')     the app shell's services: api, call, esc, state, app (internals for commands) -- see app.js setup()
-//   ctx.registry(name)      'commands' (slash commands the client handles itself), 'extensions' (the bridge-plugin UIs of web/ext), and the
-//                           'slot:<name>' registries: 'slot:composer-slash' (the bar above the composer), 'slot:chat-actions' (chat header)
+//   ctx.require('plugins-manager')   list / enable / disable / reset / subscribe (boot.mjs)
+//   ctx.registry(name)      'commands' (slash commands the client handles itself), 'extensions' (the bridge-plugin UIs of web/ext), 'renderers'
+//                           (draw a message / tool card), and the 'slot:<name>' registries: 'slot:composer-slash' (the bar above the composer),
+//                           'slot:chat-actions' (chat header), 'slot:home-actions' (home header)
 //   ctx.add(registry, key, value), ctx.on(event, fn), ctx.provide(service, value)   all undone when the plugin is disposed
-// To add a plugin: put the module here and add a line below (and its path to SHELL in sw.js so it works offline).
+// To add a plugin: put the module here and add an entry below (and its path to SHELL in sw.js so it works offline).
 export const PLUGINS = [
-  { name: 'solid-ui', essential: false, load: () => import('/plugins/solid-ui.mjs') },           // Solid + slot mounting (vendored in /vendor, import map in index.html)
-  { name: 'builtin-commands', essential: true, load: () => import('/plugins/builtin-commands.mjs') }, // /btw /model /effort /clear /new
-  { name: 'extensions', essential: false, load: () => import('/plugins/extensions.mjs') },       // web/ext/*: the UI halves of the bridge plugins (secrets, push)
-  { name: 'slash-bar', essential: false, load: () => import('/plugins/slash-bar.mjs') },         // command suggestions above the composer
-  { name: 'extensions-menu', essential: false, load: () => import('/plugins/extensions-menu.mjs') }, // the 🧩 menu in the chat header
+  { name: 'solid-ui', title: 'Solid UI layer', description: 'Draws the other plugins\u2019 screens (slots). Vendored Solid, no build step.', locked: true, load: () => import('/plugins/solid-ui.mjs') },
+  { name: 'builtin-commands', title: 'Built-in commands', description: '/btw, /model, /effort, /clear and /new, handled by the app itself.', essential: true, locked: true, load: () => import('/plugins/builtin-commands.mjs') },
+  { name: 'extensions', title: 'Computer plugin screens', description: 'The app side of the computer\u2019s plugins: the secrets dialog, notifications.', load: () => import('/plugins/extensions.mjs') },
+  { name: 'slash-bar', title: 'Command suggestions', description: 'The bar of matching commands above the message box when you type a /.', deps: ['solid-ui'], load: () => import('/plugins/slash-bar.mjs') },
+  { name: 'extensions-menu', title: '\ud83e\udde9 menu', description: 'The puzzle-piece button in a chat with the computer plugins\u2019 actions (secrets, notifications).', deps: ['solid-ui', 'extensions'], load: () => import('/plugins/extensions-menu.mjs') },
+  { name: 'chat-messages', title: 'Incremental chat view', description: 'Draws a chat\u2019s messages with Solid and only redraws the ones that changed (keeps your scroll, selection and open tool cards).', deps: ['solid-ui'], load: () => import('/plugins/chat-messages.mjs') },
+  { name: 'settings', title: 'Settings page', description: 'This page.', locked: true, deps: ['solid-ui'], load: () => import('/plugins/settings.mjs') },
 ];

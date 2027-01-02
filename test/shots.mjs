@@ -21,7 +21,7 @@ const texts = (sel) => page.$$eval(sel, (els) => els.map((e) => e.textContent.tr
 await page.goto(base); await page.waitForSelector('.sess', { timeout: 15000 }); await page.waitForTimeout(500);
 facts.home = { sessions: (await texts('.sess')).length, title: await page.title() }; await shot('1-home');
 await page.click('.sess'); await page.waitForSelector('textarea', { timeout: 10000 }); await page.waitForTimeout(800); await shot('2-chat');
-facts.chatMessages = (await texts('.msgs > *')).length;
+facts.chatMessages = (await texts('.msgs > :not(.part), .msgs > .part > *')).length;
 await page.fill('textarea', '/'); await page.waitForSelector('#slashbar:not([hidden])'); facts.slashAll = await texts('#slashbar button'); await shot('3-slash');
 await page.fill('textarea', '/bt'); await page.waitForTimeout(150); facts.slashBt = await texts('#slashbar button');
 await page.click('#slashbar button'); facts.slashPicked = await page.inputValue('textarea');

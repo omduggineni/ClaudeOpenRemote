@@ -1,10 +1,12 @@
 // Pinwheel PWA boot: the kernel (kernel.mjs), the plugins (plugins/index.mjs) and the app shell (app.js), in that order.
 //   1. a root kernel context with the shell's registries
 //   2. app.js setup(): provides the `host` service (no rendering yet)
-//   3. every plugin is loaded into its own scope; one that fails is logged and skipped
+//   3. every enabled plugin is loaded into its own scope; one that fails is logged and skipped
 //   4. app.js start(): first render
-// Safe mode (?safe=1, or automatic after 3 boots that never reached the first screen) loads only the essential plugins, so a broken plugin
-// can never make the app unusable. If the shell itself fails to load, a recovery screen offers to reset the app's cache.
+// Plugins can be switched on and off at run time (the Settings page uses the `plugins-manager` service): the choice is kept in localStorage
+// (`plugins.off`) and applies at once and at the next start. Safe mode (?safe=1, or automatic after 3 boots that never reached the first
+// screen) ignores that choice and loads only the essential plugins, so a broken plugin can never make the app unusable. If the shell itself
+// fails to load, a recovery screen offers safe mode and a cache reset.
 import { Context } from '/kernel.mjs';
 
 const LS = localStorage, tries = Number(LS.bootTries || 0), forced = /[?&]safe(=1|=true)?(&|$)/.test(location.search);
@@ -29,15 +31,54 @@ function recovery(e) {
   };
 }
 
+// ---- the plugin manager: which plugins are on, and switching them at run time
+function createManager(defs) {
+  const OFF = 'plugins.off', errors = new Map(), listeners = new Set(), loaded = []; // `loaded`: names in load order, the array `plugins` service
+  const readOff = () => { try { return new Set(JSON.parse(LS[OFF] || '[]')); } catch { return new Set(); } };
+  const writeOff = (s) => { if (s.size) LS[OFF] = JSON.stringify([...s]); else delete LS[OFF]; };
+  const def = (n) => defs.find((d) => d.name === n);
+  const wants = (d, off) => (safe ? !!d.essential : d.locked || !off.has(d.name));
+  const effective = (d, off = readOff()) => wants(d, off) && (d.deps || []).every((n) => { const x = def(n); return x && effective(x, off); });
+  const closure = (names, next) => { const out = new Set(); const walk = (n) => { if (out.has(n)) return; out.add(n); for (const m of next(n)) walk(m); }; names.forEach(walk); return out; };
+  const dependents = (n) => defs.filter((d) => (d.deps || []).includes(n)).map((d) => d.name);
+  const emit = () => { loaded.splice(0, loaded.length, ...defs.filter((d) => handles.has(d.name)).map((d) => d.name)); for (const f of [...listeners]) { try { f(); } catch (e) { console.error(e); } } };
+  async function load(d) {
+    if (handles.has(d.name)) return;
+    try { const h = root.plugin({ name: d.name, apply: (await d.load()).default }); await h.ready; handles.set(d.name, h); errors.delete(d.name); }
+    catch (e) { errors.set(d.name, String(e?.message || e)); console.error(`plugin ${d.name} failed to load:`, e); }
+  }
+  const unload = (d) => { const h = handles.get(d.name); if (h) { h.dispose(); handles.delete(d.name); } errors.delete(d.name); };
+  return {
+    safe,
+    list: () => { const off = readOff(); return defs.map((d) => ({ name: d.name, title: d.title || d.name, description: d.description || '', essential: !!d.essential, locked: !!d.locked, deps: d.deps || [],
+      enabled: effective(d, off), loaded: handles.has(d.name), error: errors.get(d.name) || null })); },
+    async start() { const off = readOff(); for (const d of defs) if (effective(d, off)) await load(d); emit(); },
+    async enable(name) { // and what it needs
+      if (safe || !def(name)) return false;
+      const off = readOff(), set = closure([name], (n) => def(n)?.deps || []);
+      for (const n of set) off.delete(n); writeOff(off);
+      for (const d of defs) if (set.has(d.name) && effective(d, off)) await load(d);
+      emit(); return true;
+    },
+    async disable(name) { // and whatever needs it
+      const d0 = def(name); if (safe || !d0 || d0.locked) return false;
+      const set = closure([name], dependents), off = readOff();
+      if ([...set].some((n) => def(n).locked)) return false; // a locked plugin stands on it
+      for (const n of set) off.add(n); writeOff(off);
+      for (const d of [...defs].reverse()) if (set.has(d.name)) unload(d);
+      emit(); return true;
+    },
+    async reset() { if (safe) return false; writeOff(new Set()); const off = new Set(); for (const d of defs) if (effective(d, off)) await load(d); emit(); return true; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    loaded,
+  };
+}
+
 try {
   const app = await import('/app.js'); app.setup(root);
-  const { PLUGINS } = await import('/plugins/index.mjs'), loaded = [];
-  for (const def of PLUGINS) {
-    if (safe && !def.essential) continue;
-    try { const h = root.plugin({ name: def.name, apply: (await def.load()).default }); await h.ready; loaded.push(def.name); handles.set(def.name, h); }
-    catch (e) { console.error(`plugin ${def.name} failed to load:`, e); }
-  }
-  root.provide('plugins', loaded); root.provide('pluginHandles', handles);
+  const { PLUGINS } = await import('/plugins/index.mjs'), manager = createManager(PLUGINS);
+  root.provide('plugins-manager', manager); root.provide('plugins', manager.loaded); // `plugins`: the names loaded now, in load order
+  await manager.start();
   await app.start();
   delete LS.bootTries; // the first screen is up: this boot counts as good
   if (safe) { const b = document.createElement('div'); b.className = 'safe-banner'; b.innerHTML = 'Safe mode: plugins are off. <a href="/">Leave</a>'; document.body.appendChild(b); }
