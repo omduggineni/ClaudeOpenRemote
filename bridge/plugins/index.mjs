@@ -1,8 +1,10 @@
 // Device plugins: optional features that hook into the device core (device.mjs) without the core knowing what they are.
 //
 // A plugin is an ES module running in the bridge process (no sandbox: it is trusted like the bridge itself). Its default export is a
-// factory: create(ctx) -> plugin object. Which plugins load: CR_PLUGINS, comma-separated, default "secrets,push"; empty = none. Each entry is
-// either a name (this folder's `<name>.mjs`) or an absolute path to a module elsewhere. Loaded once per process, at import time.
+// factory: create(ctx) -> plugin object. Which plugins load: CR_PLUGINS, comma-separated, default "secrets,push" minus whatever the owner switched off
+// with `plugins-cli.mjs disable <id>` (plugin-state.mjs); empty = none. Each entry is either a name (this folder's `<name>.mjs`) or an absolute path
+// to a module elsewhere. Loaded once per process, at import time. (Plugins installed from the coordinator's store are not listed here: the manager,
+// plugin-manager.mjs, starts them, live, from their verified files, only after the owner installed and enabled them on this machine.)
 //
 // ctx (what the core gives a plugin):
 //   runs        Map chatId -> run (read it; a run has id, harness, sessionId, cwd, dir, caps (Set), pending (Map), done, write(obj))
