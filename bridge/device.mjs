@@ -21,6 +21,10 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pluginFactories, mergeSettings } from './plugins/index.mjs';
 import { loadLegacyPlugin } from './plugins/legacy.mjs';
+import { createPluginManager, controlHandlers, linkSource } from './plugin-manager.mjs';
+import { serveControl } from './plugin-control.mjs';
+import * as PS from './plugin-state.mjs';
+import { pathToFileURL } from 'node:url';
 import { Context } from '../web/kernel.mjs';
 import { harness as harnessById, enabled as enabledHarnesses, describe as describeHarnesses, refreshModels, parseSid } from './harnesses.mjs';
 import * as acpStore from './acp-store.mjs';
@@ -349,7 +353,7 @@ const ACP_SHIM = path.join(path.dirname(new URL(import.meta.url).pathname), 'acp
 // ---- plugins (see plugins/index.mjs). Created in createDevice(); `promptKinds` = event kinds a replay skips once answered.
 const BRIDGE_DIR = path.dirname(new URL(import.meta.url).pathname);
 // The kernel (web/kernel.mjs) is what plugins hang their features on; see plugins/legacy.mjs for the events the core raises and the registries it reads.
-let loaded = false;
+let loaded = false, manager = null, started = false;
 const kernel = new Context(), pluginOps = kernel.registry('ops'), activation = kernel.registry('activation');
 const promptKinds = new Set(['permission', 'question']); kernel.provide('promptKinds', promptKinds);
 
@@ -737,10 +741,14 @@ async function stream(op, p = {}, sink) {
   return err(404, 'not found');
 }
 
-function start() {
-  kernel.emit('start');
+async function start() {
+  await manager.startup(); // installed store plugins that are switched on, verified against their pinned hash, before anything else starts
+  kernel.emit('start'); started = true;
   if (enabledHarnesses().length > 1 || enabledHarnesses()[0]?.id !== 'claude') { refreshModels(); setInterval(refreshModels, 30 * 60 * 1000).unref(); acpStore.rows({ wait: false }); }
   adoptRuns();
+  // The admin socket: how the owner, on this machine (bridge/plugins-cli.mjs), installs / enables / disables plugins. Not an op: no one on the network reaches it.
+  try { await serveControl({ sock: PS.deviceSock(), handlers: controlHandlers(manager), log: (m) => console.log(m) }); }
+  catch (e) { console.error(`plugins: no admin socket (${e.message}); manage plugins with this process stopped`); }
 }
 
 // `coordinator`: how plugins reach the coordinator half ({ call(op, params) -> { status, body } }; coordinator-plugins/): a function call when the
@@ -752,7 +760,25 @@ export function createDevice({ fileKey, coordinator = null } = {}) {
     loaded = true;
     for (const [name, fn] of Object.entries(CORE_OPS)) kernel.add('ops', name, fn); // (before the plugins: their ops cannot take a core name)
     const legacyCtx = { runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR, harness: harnessById, coordinator: coordinator || { call: async () => ({ status: 503, body: { error: 'no coordinator' } }) } };
-    for (const f of pluginFactories) loadLegacyPlugin(kernel, f, legacyCtx);
+    const builtin = pluginFactories.map((f) => loadLegacyPlugin(kernel, f, legacyCtx));
+    // Plugins from the coordinator's store that the owner installed and switched on (plugin-manager.mjs): started from the verified, pinned files.
+    const loader = {
+      async load({ id, manifest, dir, config, dataDir, late }) {
+        const mod = await import(pathToFileURL(path.join(dir, manifest.parts.device)).href);
+        const pctx = { ...legacyCtx, config, dataDir };
+        if (typeof mod.apply === 'function' && typeof mod.default !== 'function') { // native: apply(ctx, api) registers what it needs on the kernel
+          const h = kernel.plugin({ name: id, apply(ctx) { ctx.name = `plugin ${id}`; ctx.add('activation', id, { clientUI: false, legacyCaps: [] }); return mod.apply(ctx, { ...pctx, started: late }); } });
+          await h.ready; return h;
+        }
+        if (typeof mod.default !== 'function') throw new Error('the device module exports neither a default factory nor apply(ctx, api)');
+        return loadLegacyPlugin(kernel, (c) => { // (no PWA extension goes with a store plugin, so it is active for every run unless it says otherwise)
+          const p = mod.default(c); if (!p || p.name !== id) throw new Error(`the plugin's name must be "${id}"`);
+          if (p.clientUI === undefined) p.clientUI = false; return p;
+        }, pctx, { late });
+      },
+    };
+    manager = createPluginManager({ dir: PS.deviceDir(), role: 'device', source: linkSource((op, params) => legacyCtx.coordinator.call(op, params)), loader,
+      builtins: { all: PS.BUILTINS, loaded: () => builtin.map((h) => h.ctx.legacy?.name).filter(Boolean) }, isStarted: () => started });
   }
-  return { start, call, stream, file: serveFile };
+  return { start, call, stream, file: serveFile, plugins: manager };
 }

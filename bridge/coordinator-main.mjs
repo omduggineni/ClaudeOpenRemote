@@ -56,7 +56,7 @@ const LOOPBACK_OK = process.env.SERVE_LOOPBACK === '1';
 
 const dataDir = process.env.CR_DATA_DIR || path.join(BRIDGE_DIR, 'data');
 fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-const plugins = await createPluginHost({ dataDir });
+const plugins = await createPluginHost({ dataDir, admin: true });
 let mode;
 if (OIDC) {
   const oidc = createOidc({ issuer: process.env.CR_OIDC_ISSUER, clientId: process.env.CR_OIDC_CLIENT_ID, clientSecret: process.env.CR_OIDC_CLIENT_SECRET });

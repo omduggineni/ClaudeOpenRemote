@@ -41,7 +41,10 @@
 //   start()                   background work (sockets, timers); called once, before live runs are adopted
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-const NAMES = (process.env.CR_PLUGINS ?? 'secrets,push').split(',').map((s) => s.trim()).filter(Boolean);
+import * as PS from '../plugin-state.mjs';
+// (which built-ins run: CR_PLUGINS when it is set, else the defaults minus those the owner switched off with `plugins-cli.mjs disable <name>`, see plugin-state.mjs)
+const off = (() => { try { return new Set(PS.readState(PS.deviceDir()).disabledBuiltins); } catch { return new Set(); } })();
+const NAMES = (process.env.CR_PLUGINS ?? PS.BUILTINS.filter((n) => !off.has(n)).join(',')).split(',').map((s) => s.trim()).filter(Boolean);
 const factories = [];
 for (const n of NAMES) {
   let spec;

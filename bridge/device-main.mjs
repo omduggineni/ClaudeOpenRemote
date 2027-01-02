@@ -33,7 +33,7 @@ if (!fs.existsSync(keyFile)) fs.writeFileSync(keyFile, crypto.randomBytes(32).to
 let coordLink = null; // the current connection's `remote`
 const coordinator = { call: async (op, params) => { if (!coordLink) return { status: 503, body: { error: 'coordinator not connected' } }; try { return await coordLink.call(op, params); } catch (e) { return { status: 503, body: { error: e.message } }; } } };
 const device = createDevice({ fileKey: fs.readFileSync(keyFile, 'utf8').trim(), coordinator });
-device.start();
+await device.start();
 
 const wsOptions = { maxPayload: MAX_MESSAGE, ...(process.env.CR_CA_FILE ? { ca: fs.readFileSync(process.env.CR_CA_FILE) } : {}) };
 function dial(token, { onAuthFail, ...rest } = {}) {

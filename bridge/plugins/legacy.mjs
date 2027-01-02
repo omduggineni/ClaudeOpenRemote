@@ -17,9 +17,11 @@
 // Kernel registries: `ops` (device op name -> async (params, { signal }) -> { status, body }; the core's own ops are registered first, so a plugin
 // cannot take their names), `commands` (name -> { run?(params, { signal }) -> { status, body } }: listed by the `commands` op, run by the `command` op),
 // `activation` (plugin name -> { clientUI, legacyCaps }).
+// A plugin object may also have stop(): called when its scope is disposed (a store plugin being switched off), to undo what start() began.
 // Kernel service: `promptKinds` (Set of event kinds that are prompts answered by the user).
 
-export function loadLegacyPlugin(root, factory, legacyCtx) {
+// late: the device has already started (a plugin switched on while it runs): its start() is called at once, since the `start` event is past.
+export function loadLegacyPlugin(root, factory, legacyCtx, { late = false } = {}) {
   return root.plugin((ctx) => {
     const p = factory(legacyCtx);
     if (!p || typeof p.name !== 'string' || !p.name) throw new Error('plugin: needs a name');
@@ -34,6 +36,8 @@ export function loadLegacyPlugin(root, factory, legacyCtx) {
     }
     for (const [cmd, c] of Object.entries(p.commands || {})) ctx.add('commands', cmd, c);
     if (p.start) ctx.on('start', () => p.start());
+    if (late && p.start) Promise.resolve().then(() => p.start()).catch((e) => ctx._s.log(`plugin ${name}: start failed: ${e?.message || e}`));
+    if (p.stop) ctx.effect(() => () => p.stop()); // (optional: undo what start() began, when the plugin is switched off)
     if (p.onRun) ctx.on('run/created', (run) => p.onRun(run));
     if (p.onLine) ctx.on('run/line', (run, line) => p.onLine(run, line));
     if (p.filterEvent) ctx.on('run/filter', (run, o) => { p.filterEvent(run, o); });

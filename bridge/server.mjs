@@ -23,12 +23,12 @@ const LOOPBACK_OK = process.env.SERVE_LOOPBACK === '1'; // needed for `tailscale
 // The coordinator half's plugins (coordinator-plugins/) run in this process too: the device reaches them by a function call (identity local/local),
 // so e.g. the secrets vault is stored by the coordinator half exactly as it is behind a separate coordinator.
 const dataDir = process.env.CR_DATA_DIR || path.join(process.env.CR_HOME || os.homedir(), '.claude-remote', 'coordinator');
-const plugins = await createPluginHost({ dataDir });
+const plugins = await createPluginHost({ dataDir, admin: true });
 const device = createDevice({ fileKey: TOKEN, coordinator: plugins.inProcess({ account: 'local', device: 'local' }) });
 const { handler, upgrade } = createCoordinator({ device, token: TOKEN, plugins, webDir: path.join(BRIDGE_DIR, '..', 'web'), loopbackOk: LOOPBACK_OK, allowedHosts: allowedHosts() });
 
 plugins.start();
-device.start();
+await device.start();
 const binds = [...new Set(LOOPBACK_OK ? [HOST, '127.0.0.1'] : [HOST])];
 for (const h of binds) { const { server, scheme } = makeServer(handler, upgrade); server.listen(PORT, h, () => console.log(`Pinwheel bridge listening on ${scheme}://${h}:${PORT}`)); }
 console.log(`Token: ${TOKEN}`);
