@@ -18,8 +18,7 @@
 // cannot take their names), `commands` (name -> { run?(params, { signal }) -> { status, body } }: listed by the `commands` op, run by the `command` op),
 // `activation` (plugin name -> { clientUI, legacyCaps }).
 // A plugin object may also have stop(): called when its scope is disposed (a store plugin being switched off), to undo what start() began.
-// Kernel services: `promptKinds` (Set of event kinds that are prompts answered by the user), `file-server` ((query) -> { status, body | headers, stream? }: what the
-// core's `file` interface serves; provided by a plugin's serveFile).
+// Kernel service: `promptKinds` (Set of event kinds that are prompts answered by the user).
 
 // late: the device has already started (a plugin switched on while it runs): its start() is called at once, since the `start` event is past.
 export function loadLegacyPlugin(root, factory, legacyCtx, { late = false } = {}) {
@@ -49,7 +48,6 @@ export function loadLegacyPlugin(root, factory, legacyCtx, { late = false } = {}
     if (p.versionTag) ctx.on('session/version', (id) => p.versionTag(id) || '');
     if (p.displayInput) ctx.on('tool/input', (input, tool) => p.displayInput(tool, input));
     if (p.info) ctx.on('info', () => p.info() || {});
-    if (p.serveFile) ctx.provide('file-server', (q) => p.serveFile(q)); // the core's `file` (signed /api/file links) is answered by this
     ctx.legacy = p;
   });
 }

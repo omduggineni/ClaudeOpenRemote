@@ -341,7 +341,10 @@ function userContent(prompt, images) {
 }
 
 // Extra system-prompt context, only added to runs started through this bridge.
-const BRIDGE_PROMPT = `You are being used through "Pinwheel", a phone/web chat client for this Mac. The user is away from the machine and cannot open local files.`;
+const BRIDGE_PROMPT = `You are being used through "Pinwheel", a phone/web chat client for this Mac. The user is away from the machine and cannot open local files.
+To show or hand over a file (video, image, audio, PDF, archive, document, log, any other file) put an attachment marker on its own line in your reply:
+[[attachment:/absolute/path/to/file|Optional caption]]
+Rules: the path must be absolute (or start with ~/) and the file must already exist when you write the marker; the caption is optional (omit the "|"). The client renders it as a card: images are previewed, videos/audio/PDFs can be played or viewed in-app, and every attachment can be downloaded. Do not paste file contents or a bare path when the user wants the file itself. Do not put markers inside code blocks. Use one marker per file. If you generate a file for the user (screenshot, recording, export, render), attach it.`;
 
 const RUNS_DIR = process.env.RUNS_DIR || path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'runs');
 const RUNNER = path.join(path.dirname(new URL(import.meta.url).pathname), 'runner.mjs');
@@ -569,11 +572,48 @@ function runBtw({ question, sessionId, cwd, model }, signal) {
   });
 }
 
-// ---- signed-link file serving (the coordinator's /api/file and the device link call `file`). What is served and how is a plugin's business
-// (plugins/attachments.mjs provides the `file-server` service); without one no link is valid.
-function serveFile(q) {
-  const f = kernel.inject('file-server');
-  return f ? f(q) : { status: 404, body: { error: 'not found' } };
+// ---- attachments: files Claude references with [[attachment:/path|caption]]. Served via short-lived HMAC-signed URLs
+// (so <img>/<video> tags work without the bearer token in the URL).
+const FILE_TYPES = { // inline-safe types; anything else is always served as a download
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic',
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.aac': 'audio/aac',
+  '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.log': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8',
+  '.json': 'text/plain; charset=utf-8', '.csv': 'text/plain; charset=utf-8',
+};
+const FILE_TTL_MS = 24 * 3600 * 1000;
+const fileSig = (p, exp) => crypto.createHmac('sha256', FILE_KEY).update('file\0' + p + '\0' + exp).digest('hex');
+function resolveFile(p, cwd) {
+  if (typeof p !== 'string' || !p || p.includes('\0')) return null;
+  if (p === '~' || p.startsWith('~/')) p = path.join(os.homedir(), p.slice(1));
+  else if (!path.isAbsolute(p)) p = path.resolve(cwd && fs.existsSync(cwd) ? cwd : os.homedir(), p);
+  try { const real = fs.realpathSync(p); return fs.statSync(real).isFile() ? real : null; } catch { return null; }
+}
+function describeFile(real) {
+  const ext = path.extname(real).toLowerCase(), mime = FILE_TYPES[ext];
+  const kind = !mime ? 'file' : mime.startsWith('image/') && ext !== '.heic' ? 'image' : mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : ext === '.pdf' ? 'pdf' : ext === '.heic' ? 'file' : 'text';
+  const exp = Date.now() + FILE_TTL_MS;
+  return { name: path.basename(real), size: fs.statSync(real).size, kind, url: `/api/file?p=${encodeURIComponent(real)}&exp=${exp}&sig=${fileSig(real, exp)}` };
+}
+// Signed-link file serving. Returns a plain description of the response: { status, body } (JSON error) or { status, headers, stream? }.
+function serveFile({ method, p, exp, sig, download, range }) {
+  if (!(Number(exp) > Date.now()) || !safeEq(sig, fileSig(p, exp))) return { status: 401, body: { error: 'bad or expired link' } };
+  let st; try { st = fs.statSync(p); if (!st.isFile()) throw 0; } catch { return { status: 404, body: { error: 'file not found' } }; }
+  const ext = path.extname(p).toLowerCase(), type = FILE_TYPES[ext];
+  const dl = download === true || !type;
+  const headers = { 'content-type': type || 'application/octet-stream', 'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff',
+    'content-disposition': `${dl ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(path.basename(p))}`, 'cache-control': 'private, max-age=3600' };
+  if (ext !== '.pdf') headers['content-security-policy'] = "sandbox; default-src 'none'; media-src 'self'; img-src 'self'; style-src 'unsafe-inline'"; // PDF viewers break under sandbox
+  let start = 0, end = st.size - 1, code = 200;
+  const m = (range || '').match(/^bytes=(\d*)-(\d*)$/);
+  if (m && (m[1] || m[2])) {
+    if (m[1]) { start = Number(m[1]); if (m[2]) end = Math.min(end, Number(m[2])); } else { start = Math.max(0, st.size - Number(m[2])); }
+    if (start > end || start >= st.size) return { status: 416, headers: { 'content-range': `bytes */${st.size}` } };
+    code = 206; headers['content-range'] = `bytes ${start}-${end}/${st.size}`;
+  }
+  headers['content-length'] = st.size ? end - start + 1 : 0;
+  if (method === 'HEAD' || !st.size) return { status: code, headers };
+  return { status: code, headers, stream: fs.createReadStream(p, { start, end }) };
 }
 
 
@@ -599,7 +639,7 @@ const err = (status, error, extra) => ({ status, body: { error, ...extra } });
 const CORE_OPS = {
   async info(p = {}, { signal } = {}) { // `harnesses` only when there is a choice (or it is not Claude Code), so a Claude-only device answers exactly as before
     const hs = enabledHarnesses(), multi = hs.length !== 1 || hs[0].id !== 'claude';
-    return ok(Object.assign({ name: os.hostname().replace(/\.local$/, ''), folders: folders(), version: 3 }, multi ? { harnesses: describeHarnesses() } : {}, ...kernel.collect('info')));
+    return ok(Object.assign({ name: os.hostname().replace(/\.local$/, ''), folders: folders(), version: 3, attachments: true }, multi ? { harnesses: describeHarnesses() } : {}, ...kernel.collect('info')));
   },
   async sessions(p = {}, { signal } = {}) {
     // mark sessions that currently have a live run (and whether it is blocked on an approval/question)
@@ -637,6 +677,10 @@ const CORE_OPS = {
   },
   async runs(p = {}, { signal } = {}) {
     return ok([...runs.values()].filter((r) => !r.done).map((r) => ({ chatId: r.id, sessionId: r.sessionId, cwd: r.cwd, seq: r.seq, startedAt: r.startedAt })));
+  },
+  async attachments(p = {}, { signal } = {}) { // resolve marker paths -> signed URLs + metadata
+    const items = (Array.isArray(p.paths) ? p.paths : []).slice(0, 50).map((x) => { const real = resolveFile(x, p.cwd); return { path: x, ...(real ? describeFile(real) : { missing: true }) }; });
+    return ok(items);
   },
   async permission(p = {}, { signal } = {}) {
     return ok({ ok: answerPermission(p) });
@@ -715,7 +759,7 @@ export function createDevice({ fileKey, coordinator = null } = {}) {
   if (!loaded) { // (one device per process: plugins are created once)
     loaded = true;
     for (const [name, fn] of Object.entries(CORE_OPS)) kernel.add('ops', name, fn); // (before the plugins: their ops cannot take a core name)
-    const legacyCtx = { runs, emit, fileKey: () => FILE_KEY, CLAUDE, RUNS_DIR, BRIDGE_DIR, harness: harnessById, coordinator: coordinator || { call: async () => ({ status: 503, body: { error: 'no coordinator' } }) } };
+    const legacyCtx = { runs, emit, CLAUDE, RUNS_DIR, BRIDGE_DIR, harness: harnessById, coordinator: coordinator || { call: async () => ({ status: 503, body: { error: 'no coordinator' } }) } };
     const builtin = pluginFactories.map((f) => loadLegacyPlugin(kernel, f, legacyCtx));
     // Plugins from the coordinator's store that the owner installed and switched on (plugin-manager.mjs): started from the verified, pinned files.
     const loader = {
