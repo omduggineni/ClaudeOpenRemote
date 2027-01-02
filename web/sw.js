@@ -1,5 +1,5 @@
 // App-shell cache only. API traffic (/api/*) and sign-in (/auth/*: the callback page carries the new session) are never cached or intercepted.
-const CACHE = 'pinwheel-v24';
+const CACHE = 'pinwheel-v25';
 const SHELL = ['/', '/boot.mjs', '/kernel.mjs', '/app.js', '/plugins/index.mjs', '/plugins/solid-ui.mjs', '/plugins/builtin-commands.mjs', '/plugins/extensions.mjs', '/plugins/slash-bar.mjs', '/plugins/extensions-menu.mjs', '/plugins/chat-messages.mjs', '/plugins/settings.mjs', '/vendor/solid.js', '/vendor/solid-web.js', '/vendor/solid-store.js', '/vendor/solid-html.js', '/ext/index.mjs', '/ext/secrets.mjs', '/ext/push.mjs', '/rpc.mjs', '/style.css', '/manifest.webmanifest', '/icon-192.png', '/favicon-32.png', '/pinwheel.svg'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => clients.claim())); });
