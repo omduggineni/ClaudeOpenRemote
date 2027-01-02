@@ -1,7 +1,7 @@
 // Device plugins: optional features that hook into the device core (device.mjs) without the core knowing what they are.
 //
 // A plugin is an ES module running in the bridge process (no sandbox: it is trusted like the bridge itself). Its default export is a
-// factory: create(ctx) -> plugin object. Which plugins load: CR_PLUGINS, comma-separated, default "attachments,secrets,push" minus whatever the owner switched off
+// factory: create(ctx) -> plugin object. Which plugins load: CR_PLUGINS, comma-separated, default "secrets,push" minus whatever the owner switched off
 // with `plugins-cli.mjs disable <id>` (plugin-state.mjs); empty = none. Each entry is either a name (this folder's `<name>.mjs`) or an absolute path
 // to a module elsewhere. Loaded once per process, at import time. (Plugins installed from the coordinator's store are not listed here: the manager,
 // plugin-manager.mjs, starts them, live, from their verified files, only after the owner installed and enabled them on this machine.)
@@ -38,7 +38,6 @@
 //   filterPage(sessionId, body) -> body   may rewrite a transcript page before it leaves the device
 //   versionTag(sessionId) -> string       appended to a session's cache version (change it when filterPage's output would change)
 //   displayInput(toolName, input) -> input   what the approval card shows for a tool call
-//   serveFile(query) -> { status, body } | { status, headers, stream? }   answers the core's `file` (signed /api/file links); one plugin only
 //   ops: { name: async (params, { signal }) -> { status, body } }   extra device ops (no core op can be overridden)
 //   commands: { name: { run(params, { signal }) -> { status, body } } }   commands the PWA's slash bar lists (op `commands`) and runs (op `command`, params { name, params })
 //   start()                   background work (sockets, timers); called once, before live runs are adopted
