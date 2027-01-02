@@ -25,7 +25,7 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
 
 // 1. normal boot: every plugin loaded, no errors
 { const { page, errors, ctx } = await open(); await home(page);
-  assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'slash-bar', 'extensions-menu', 'chat-messages', 'settings']); assert.deepEqual(errors, []); ok('all plugins load in their scopes, no errors');
+  assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'slash-bar', 'extensions-menu', 'attachments', 'chat-messages', 'settings']); assert.deepEqual(errors, []); ok('all plugins load in their scopes, no errors');
   assert.equal(await page.evaluate(() => localStorage.bootTries), undefined); ok('the boot counter is cleared once the first screen is up');
 
   // 2. a plugin added at run time: a client command + it shows in the slash bar and runs
@@ -57,7 +57,7 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
 
 // 7. a plugin that fails to load is skipped; everything else works
 { const { page, errors, ctx } = await open('', { route: (p) => p.route('**/plugins/slash-bar.mjs', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: 'export default (ctx) => { throw new Error("broken on purpose"); };' })) });
-  await home(page); assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'extensions-menu', 'chat-messages', 'settings']);
+  await home(page); assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'extensions-menu', 'attachments', 'chat-messages', 'settings']);
   assert.ok(errors.some((e) => /slash-bar failed to load/.test(e) || /broken on purpose/.test(e))); assert.ok(await page.$('#exts'));
   await page.fill('textarea', 'perm please'); await page.click('#send'); await page.waitForSelector('.perm .allow'); await page.click('.perm .allow'); await page.waitForFunction(() => document.body.innerText.includes('listed'));
   ok('a broken plugin is skipped and logged; the rest of the app works'); await ctx.close(); }
@@ -110,13 +110,13 @@ const flip = async (page, name) => { await (await sw(page, name)).click(); await
 { const { page, errors, ctx } = await open(); await page.waitForSelector('.sess');
   await page.click('#settings'); await page.waitForSelector('.settings');
   const rows = await page.$$eval('.prow', (r) => r.map((x) => x.dataset.plugin));
-  assert.deepEqual(rows, ['solid-ui', 'builtin-commands', 'extensions', 'slash-bar', 'extensions-menu', 'chat-messages', 'settings']); ok('the Settings page lists every plugin');
+  assert.deepEqual(rows, ['extensions', 'slash-bar', 'extensions-menu', 'attachments', 'chat-messages', 'solid-ui', 'builtin-commands', 'settings']); ok('the Settings page lists every plugin (the always-on ones last)');
   for (const n of ['solid-ui', 'builtin-commands', 'settings']) assert.equal(await (await sw(page, n)).isDisabled(), true, n + ' is locked');
   for (const n of ['extensions', 'slash-bar', 'extensions-menu', 'chat-messages']) assert.equal(await state(page, n), true, n + ' on by default'); ok('locked plugins cannot be switched off, the others are on');
 
   // switching off the extensions plugin also switches off what needs it (the extensions menu), live and persisted
   await flip(page, 'extensions'); assert.equal(await state(page, 'extensions'), false); assert.equal(await state(page, 'extensions-menu'), false, 'the dependent goes with it');
-  assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'slash-bar', 'chat-messages', 'settings']);
+  assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'slash-bar', 'attachments', 'chat-messages', 'settings']);
   assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage['plugins.off'])).sort(), ['extensions', 'extensions-menu']); ok('switching a plugin off also switches off its dependents, and it is saved');
   // switching the dependent back on brings its dependency with it
   await flip(page, 'extensions-menu'); assert.equal(await state(page, 'extensions'), true); assert.equal(await state(page, 'extensions-menu'), true);
@@ -157,7 +157,7 @@ const flip = async (page, name) => { await (await sw(page, name)).click(); await
 
 // 16. a saved choice applies at the next start, and safe mode ignores it (and has no Settings page: it loads nothing but the essentials)
 { const { page, ctx } = await open(); await page.waitForSelector('.sess'); await page.evaluate(() => { localStorage['plugins.off'] = '["extensions","chat-messages"]'; });
-  await page.reload(); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'slash-bar', 'settings']); ok('a saved choice is applied at the next start (and dependents stay off)');
+  await page.reload(); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'slash-bar', 'attachments', 'settings']); ok('a saved choice is applied at the next start (and dependents stay off)');
   await page.goto(base + '/?safe=1'); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), ['builtin-commands']); assert.ok(!(await page.$('#settings')));
   assert.equal(await page.evaluate(() => localStorage['plugins.off']), '["extensions","chat-messages"]', 'safe mode does not touch the saved choice'); ok('safe mode loads only the essentials and leaves the saved choice alone'); await ctx.close(); }
 

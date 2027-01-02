@@ -10,7 +10,7 @@
 //   ctx.require('host')     the app shell's services: api, call, esc, state, app (internals for commands) -- see app.js setup()
 //   ctx.require('plugins-manager')   list / enable / disable / reset / subscribe (boot.mjs)
 //   ctx.registry(name)      'commands' (slash commands the client handles itself), 'extensions' (the bridge-plugin UIs of web/ext), 'renderers'
-//                           (draw a message / tool card), and the 'slot:<name>' registries: 'slot:composer-slash' (the bar above the composer),
+//                           (draw a message / tool card), 'md-blocks' (line blocks of the markdown renderer: { re, html(...match) }), and the 'slot:<name>' registries: 'slot:composer-slash' (the bar above the composer), 'slot:composer-tools' (buttons in the message box's row), 'slot:composer-thumbs' (the strip above the text),
 //                           'slot:chat-actions' (chat header), 'slot:home-actions' (home header)
 //   ctx.add(registry, key, value), ctx.on(event, fn), ctx.provide(service, value)   all undone when the plugin is disposed
 // To add a plugin: put the module here and add an entry below (and its path to SHELL in sw.js so it works offline).
@@ -20,6 +20,7 @@ export const PLUGINS = [
   { name: 'extensions', title: 'Computer plugin screens', description: 'The app side of the computer\u2019s plugins: the secrets dialog, notifications.', load: () => import('/plugins/extensions.mjs') },
   { name: 'slash-bar', title: 'Command suggestions', description: 'The bar of matching commands above the message box when you type a /.', deps: ['solid-ui'], load: () => import('/plugins/slash-bar.mjs') },
   { name: 'extensions-menu', title: '\ud83e\udde9 menu', description: 'The puzzle-piece button in a chat with the computer plugins\u2019 actions (secrets, notifications).', deps: ['solid-ui', 'extensions'], load: () => import('/plugins/extensions-menu.mjs') },
+  { name: 'attachments', title: 'Attachments', description: 'Files the agent sends you (cards, a viewer, downloads) and the \ud83d\udcce button to send it photos.', deps: ['solid-ui'], load: () => import('/plugins/attachments.mjs') },
   { name: 'chat-messages', title: 'Incremental chat view', description: 'Draws a chat\u2019s messages with Solid and only redraws the ones that changed (keeps your scroll, selection and open tool cards).', deps: ['solid-ui'], load: () => import('/plugins/chat-messages.mjs') },
   { name: 'settings', title: 'Settings page', description: 'This page.', locked: true, deps: ['solid-ui'], load: () => import('/plugins/settings.mjs') },
 ];

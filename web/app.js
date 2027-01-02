@@ -5,6 +5,8 @@ const $app = document.getElementById('app');
 // components mounted into it are disposed when the screen is rebuilt.
 let kernel = null, viewScope = null;
 const setView = (h) => { viewScope?.dispose(); viewScope = kernel?.extend('view') ?? null; $app.innerHTML = h; };
+// `composer-extras` (a plugin's service): { has() -> bool, take() -> { params, msg } }: things attached to the message being written (the attachments plugin's images)
+const extras = () => kernel?.inject('composer-extras');
 const mountSlot = (name, el, props) => kernel?.inject('ui')?.mountSlot(name, el, props, viewScope);
 const LS = localStorage;
 const S = {
@@ -129,7 +131,8 @@ function md(t) {
     for (k++; k < src.length && !close.test(src[k]); k++) body.push(ind ? src[k].replace(new RegExp(`^ {0,${ind.length}}`), '') : src[k]);
     kept.push(ind + hold(codeHTML(body.join('\n'), lang.replace(/^\{?\.?|\}$/g, '')))); // fence content is never parsed as markdown/attachments
   }
-  t = kept.join('\n').replace(/^[ \t]*\[\[attachment:([^\]|\n]+?)(?:\|([^\]\n]*))?\]\][ \t]*$/gm, (_, p, cap) => hold(attHTML(p.trim(), (cap || '').trim())));
+  t = kept.join('\n');
+  for (const [, b] of kernel?.registry('md-blocks').entries() ?? []) t = t.replace(b.re, (...m) => hold(b.html(...m))); // plugins' own line blocks (e.g. an attachment marker); not parsed inside fences
   t = esc(t);
   const inline = (x) => x.replace(/(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (_, b, c) => hold(`<code>${c.trim() || c}</code>`)).replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
   let out = '', para = [], list = null;
@@ -172,41 +175,6 @@ async function copyText(s) {
   let ok = false; try { ok = document.execCommand('copy'); } catch {} ta.remove(); return ok;
 }
 
-// ---------- attachments ([[attachment:/path|caption]] in assistant text)
-const ATT = new Map(); // "device\0cwd\0path" -> info | 'loading'  (info = {name,size,kind,url} or {missing:true}); the same path is a different file on another computer
-const attKey = (dev, cwd, p) => (dev || '') + '\0' + cwd + '\0' + p;
-const ATT_ICON = { video: '🎬', audio: '🎵', pdf: '📄', text: '📝', file: '📎', image: '🖼' };
-const fmtSize = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(2) + ' GB';
-function attHTML(p, cap) {
-  const cwd = S.chat?.cwd || '', key = attKey(S.chat?.dev, cwd, p), i = ATT.get(key), label = esc(cap || (i && i.name) || base(p));
-  const data = `data-p="${esc(p)}"`;
-  if (!i || i === 'loading') return `<div class="att" ${data}><span class="ai">⏳</span><span class="an">${label}</span></div>`;
-  if (i.missing) return `<div class="att missing" ${data}><span class="ai">⚠️</span><span class="an">${label}<small>File not found: ${esc(p)}</small></span></div>`;
-  const dl = `<a class="adl" href="${esc(i.url)}&download=1" download="${esc(i.name)}" aria-label="Download">⬇</a>`;
-  const open = `data-open="${esc(key)}"`;
-  if (i.kind === 'image') return `<div class="att img" ${data}><img src="${esc(i.url)}" alt="${label}" loading="lazy" ${open}><div class="arow"><span class="an">${label}<small>${fmtSize(i.size)}</small></span>${dl}</div></div>`;
-  return `<div class="att" ${data}><button class="abtn" ${open}><span class="ai">${ATT_ICON[i.kind] || '📎'}</span><span class="an">${label}<small>${esc(i.name)} · ${fmtSize(i.size)}</small></span></button>${dl}</div>`;
-}
-// Resolve any attachment markers not yet known, then re-render once.
-function resolveAttachments(msgs, cwd, dev) {
-  const need = new Set();
-  for (const m of msgs) if (m.r === 'a' && m.t) for (const x of m.t.matchAll(/^[ \t]*\[\[attachment:([^\]|\n]+?)(?:\|[^\]\n]*)?\]\][ \t]*$/gm)) { const p = x[1].trim(); if (!ATT.has(attKey(dev, cwd, p))) need.add(p); }
-  if (!need.size) return;
-  for (const p of need) ATT.set(attKey(dev, cwd, p), 'loading');
-  api('/api/attachments', { paths: [...need], cwd }, dev).then((items) => { for (const it of items) ATT.set(attKey(dev, cwd, it.path), it); })
-    .catch(() => { for (const p of need) ATT.delete(attKey(dev, cwd, p)); }).then(() => { if (S.chat && S.chat.cwd === cwd && S.chat.dev === dev) renderChat(true); });
-}
-function openViewer(key) {
-  const i = ATT.get(key); if (!i || i === 'loading' || i.missing) return;
-  const body = i.kind === 'image' ? `<img src="${esc(i.url)}" alt="">` : i.kind === 'video' ? `<video src="${esc(i.url)}" controls autoplay playsinline></video>`
-    : i.kind === 'audio' ? `<audio src="${esc(i.url)}" controls autoplay></audio>` : `<iframe src="${esc(i.url)}" title="${esc(i.name)}"></iframe>`;
-  const v = document.createElement('div'); v.className = 'viewer';
-  v.innerHTML = `<div class="vbar"><b>${esc(i.name)}</b><a href="${esc(i.url)}&download=1" download="${esc(i.name)}">Download</a><button aria-label="Close">✕</button></div><div class="vbody">${body}</div>`;
-  const close = () => { v.querySelector('video,audio')?.pause(); v.remove(); };
-  v.querySelector('button').onclick = close; v.querySelector('.vbody').onclick = (e) => { if (e.target.classList.contains('vbody')) close(); };
-  document.body.appendChild(v);
-}
-
 // ---------- views
 function render() {
   if (!S.token) return renderSetup();
@@ -244,9 +212,9 @@ function composerHTML(id, placeholder, showPills) {
     ${showPills ? `<div class="pills">
       ${S.devices.length > 1 ? `<label class="pill"><i class="devdot ${devOn(S.dev) ? 'on' : ''}"></i><select id="device" aria-label="Computer">${deviceOptions()}</select></label>` : ''}
       <label class="pill">📁 <select id="folder">${folderOptions()}</select></label></div>` : ''}
-    <div class="box"><div class="thumbs" id="thumbs"></div><textarea id="${id}" rows="1" placeholder="${placeholder}"></textarea>
+    <div class="box"><div class="thumbs" id="thumbs" hidden></div><textarea id="${id}" rows="1" placeholder="${placeholder}"></textarea>
       <div class="row">
-        <button class="btn" id="attach" title="Attach image">${ICON.clip}</button><input type="file" id="file" accept="image/*" multiple hidden>
+        <span id="composer-tools" style="display:contents"></span>
         <button class="mdl" id="opts" title="Model, effort & permissions">${optsLabel()}</button>
         <span class="sp"></span>
         <button class="btn ${S.voice.listening && !S.voice.on ? 'rec' : ''}" id="mic" title="Dictate">${ICON.mic}</button>
@@ -255,7 +223,6 @@ function composerHTML(id, placeholder, showPills) {
       </div></div></div>`;
 }
 const ICON = {
-  clip: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12l-8.5 8.5a5 5 0 0 1-7-7L14 5a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 8"/></svg>',
   mic: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
   wave: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg>',
   up: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
@@ -286,36 +253,13 @@ function openOptions() {
   document.body.appendChild(el);
 }
 
-// ---------- image attachments
-// Downscaled to <=1600px JPEG in the browser so phone photos stay small over Tailscale; sent base64 with the next prompt.
-S.images ||= [];
-async function shrink(file) {
-  const bmp = await createImageBitmap(file);
-  const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
-  const cv = document.createElement('canvas'); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
-  const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height); g.drawImage(bmp, 0, 0, cv.width, cv.height);
-  const url = cv.toDataURL('image/jpeg', 0.85);
-  return { mediaType: 'image/jpeg', data: url.split(',')[1], url };
-}
-function renderThumbs() {
-  const el = document.getElementById('thumbs'); if (!el) return;
-  el.hidden = !S.images.length;
-  el.innerHTML = S.images.map((im, i) => `<div class="th"><img src="${im.url}" alt=""><button data-i="${i}" aria-label="Remove">✕</button></div>`).join('');
-  el.querySelectorAll('button').forEach((b) => (b.onclick = () => { S.images.splice(+b.dataset.i, 1); renderThumbs(); }));
-}
-
 function wireComposer(id, onSend) {
   const ta = document.getElementById(id);
   const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px'; };
   ta.oninput = grow; // (the slash bar plugin listens to the same input events)
-  const go = () => { const t = ta.value.trim(); if (t || S.images.length) { ta.value = ''; grow(); ta.dispatchEvent(new Event('input')); routeSend(t, onSend); } };
-  const file = document.getElementById('file');
-  document.getElementById('attach').onclick = () => file.click();
-  file.onchange = async () => {
-    for (const f of [...file.files].slice(0, 10 - S.images.length)) { try { S.images.push(await shrink(f)); } catch { alert('Could not read ' + f.name); } }
-    file.value = ''; renderThumbs();
-  };
-  renderThumbs();
+  const go = () => { const t = ta.value.trim(); if (t || extras()?.has()) { ta.value = ''; grow(); ta.dispatchEvent(new Event('input')); routeSend(t, onSend); } };
+  mountSlot('composer-thumbs', document.getElementById('thumbs'), {});
+  mountSlot('composer-tools', document.getElementById('composer-tools'), { ta });
   mountSlot('composer-slash', document.getElementById('slashbar'), { ta, grow, load: loadCommands });
   // while a run is going the button is Stop, unless a /btw side question is typed
   document.getElementById('send').onclick = () => (id === 'reply' && S.chat?.running && !clientCmd(ta.value.trim())?.def.midRun ? stopChat() : go());
@@ -336,13 +280,13 @@ const clientCmd = (t) => { const m = t.match(/^\/(\w[\w:-]*)\s*([\s\S]*)$/); con
 function routeSend(t, onSend) {
   const hit = clientCmd(t);
   const pm = !hit && t.match(/^\/(\w[\w:-]*)\s*([\s\S]*)$/);
-  if (pm && S.pluginCmds?.has(pm[1].toLowerCase()) && !S.images.length) { // a command a plugin on the computer runs itself (op `command`)
+  if (pm && S.pluginCmds?.has(pm[1].toLowerCase()) && !extras()?.has()) { // a command a plugin on the computer runs itself (op `command`)
     const c = S.chat, note = (x) => { if (c) { c.msgs.push({ r: 's', t: x }); renderChat(true); } else alert(x); };
     return extCall('command', { name: pm[1].toLowerCase(), params: { arg: pm[2].trim(), sessionId: c?.sessionId || null, cwd: c?.cwd || S.folder } }, c ? c.dev : S.dev)
       .then((r) => note(r.body?.text ?? r.body?.error ?? `/${pm[1]}: done`), (e) => note(e.message));
   }
   if (!hit) return onSend(t);
-  if (S.images.length) return alert('Images can only be attached to a regular message, not a /' + hit.name + ' command.');
+  if (extras()?.has()) return alert('Attachments can only be sent with a regular message, not a /' + hit.name + ' command.');
   const c = S.chat, note = (x) => { if (c) { c.msgs.push({ r: 's', t: x }); renderChat(true); } else alert(x); };
   hit.def.run(hit.arg, { chat: c, note });
 }
@@ -501,7 +445,7 @@ function customHTML(m, c) {
 // Classic rendering joins them into #msgs; a `chat-view` plugin (plugins/chat-messages.mjs) instead redraws only the parts whose string changed.
 function msgsParts() {
   const c = S.chat; c.open ||= new Set();
-  const items = c.msgs.map((m) => customHTML(m, c) ?? (m.r === 'u' ? `<div class="u">${m.imgs?.length ? `<div class="uimgs">${m.imgs.map((u) => `<img src="${u}" alt="">`).join('')}</div>` : m.nimg ? `<div class="note">🖼 ${m.nimg} image${m.nimg > 1 ? 's' : ''}</div>` : ''}${esc(m.t)}</div>` : m.r === 'a' ? `<div class="a">${md(m.t)}</div>`
+  const items = c.msgs.map((m) => customHTML(m, c) ?? (m.r === 'u' ? `<div class="u">${esc(m.t)}</div>` : m.r === 'a' ? `<div class="a">${md(m.t)}</div>`
     : m.r === 'c' ? `<div class="divider"><span>${esc(m.t)}</span></div>` : m.r === 's' ? `<div class="note">${esc(m.t)}</div>`
     : m.r === 'b' ? `<div class="btw"><div class="bq"><b>/btw</b> ${esc(m.q)}<button class="bx" data-x="${c.msgs.indexOf(m)}" aria-label="Dismiss">✕</button></div>${m.loading ? '<div class="spin">●●●</div>' : `<div class="${m.err ? 'err-t' : 'a'}">${md(m.a || '')}</div>`}</div>`
     : toolHTML(m, c.open.has(m.id))));
@@ -541,8 +485,7 @@ function updateMsgs(keepScroll) {
   wireQuestions(m);
   const ob = document.getElementById('older'); if (ob) ob.onclick = () => { c.histErr = false; loadOlder(); };
   if (c.histStart && !c.histErr && !c.loadingOlder && m.scrollTop < 400) setTimeout(loadOlder); // first page doesn't fill the screen
-  m.querySelectorAll('[data-open]').forEach((b) => (b.onclick = () => openViewer(b.dataset.open)));
-  resolveAttachments(c.msgs, c.cwd, c.dev);
+  kernel?.emit('chat/rendered', c, m); // plugins wire what they drew into the list (e.g. attachment cards)
   m.querySelectorAll('.bx').forEach((b) => (b.onclick = () => { c.msgs.splice(Number(b.dataset.x), 1); renderChat(true); }));
   m.querySelectorAll('.perm:not(.qcard) button').forEach((b) => (b.onclick = () => answerPerm(b.closest('.perm').dataset.rid, b.dataset.a === '1', b.dataset.r === '1')));
   const send = document.getElementById('send'); const want = c.running ? 'stop' : 'up';
@@ -637,12 +580,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function sendChat(prompt) {
   const c = S.chat; if (c.running) return;
-  const images = S.images; S.images = []; renderThumbs();
+  const ex = extras()?.take() ?? {}; // what plugins attach to this message: { params (for the chat op), msg (for the message on screen) }
   // client-chosen run id: if the POST response is lost, retrying with the same id re-attaches instead of starting a second run
   const id = newId();
   const h = chatHarness(c); c.harness = h;
-  c.msgs.push({ r: 'u', t: prompt, imgs: images.map((i) => i.url) }); c.error = null; c.lastSeq = 0; c.reqId = id; c.gotEvent = false; c.attached = false; c.offlineTries = 0;
-  await streamRun(streamOpener('chat', { id, prompt, images: images.map(({ mediaType, data }) => ({ mediaType, data })), cwd: c.cwd, sessionId: c.sessionId, model: modelOf(h) || undefined, effort: S.effort, permissionMode: S.perm, ...(h !== 'claude' ? { harness: h } : {}), caps: ['question'], extensions: extIds() }, c.dev));
+  c.msgs.push({ r: 'u', t: prompt, ...ex.msg }); c.error = null; c.lastSeq = 0; c.reqId = id; c.gotEvent = false; c.attached = false; c.offlineTries = 0;
+  await streamRun(streamOpener('chat', { id, prompt, ...ex.params, cwd: c.cwd, sessionId: c.sessionId, model: modelOf(h) || undefined, effort: S.effort, permissionMode: S.perm, ...(h !== 'claude' ? { harness: h } : {}), caps: ['question'], extensions: extIds() }, c.dev));
 }
 
 async function streamRun(open) {
@@ -784,7 +727,7 @@ export function setup(k) {
   const newConversation = (c) => { c.sessionId = null; c.msgs = []; c.pending = []; c.error = null; c.lastSeq = 0; c.reqId = null; renderChat(); };
   kernel.on('service/chat-view', () => { if (S.chat && document.getElementById('msgs')) updateMsgs(true); }); // a chat on screen switches to / from the plugin's drawing at once
   kernel.provide('host', { api, call: extCall, esc, state: () => ({ chat: S.chat, dev: S.dev, devices: S.devices }),
-    app: { S, curH, modelsOf, modelOf, modelKey, save, EFFORTS, refreshOpts, btw, newConversation } });
+    app: { S, curH, modelsOf, modelOf, modelKey, save, EFFORTS, refreshOpts, btw, newConversation, renderChat } });
 }
 export async function start() {
   if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js');
