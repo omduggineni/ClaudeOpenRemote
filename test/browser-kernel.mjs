@@ -120,11 +120,10 @@ const flip = async (page, name) => { await (await sw(page, name)).click(); await
   // switching off the extensions plugin also switches off what needs it (the extensions menu), live and persisted
   await flip(page, 'extensions'); assert.equal(await state(page, 'extensions'), false); assert.equal(await state(page, 'extensions-menu'), false, 'the dependent goes with it');
   assert.deepEqual(await plugins(page), without('extensions', 'extensions-menu', 'secrets', 'push'));
-  assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage['plugins.off'])).sort(), ['extensions', 'extensions-menu', 'push', 'secrets']); ok('switching a plugin off also switches off its dependents, and it is saved');
+  assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage['plugins.off'])).sort(), ['extensions', 'extensions-menu']); ok('switching a plugin off also switches off its dependents, and it is saved');
   // switching the dependent back on brings its dependency with it
   await flip(page, 'extensions-menu'); assert.equal(await state(page, 'extensions'), true); assert.equal(await state(page, 'extensions-menu'), true);
-  assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage['plugins.off'])).sort(), ['push', 'secrets'], 'what stood on it stays off until it is switched on itself');
-  await flip(page, 'secrets'); await flip(page, 'push'); assert.equal(await page.evaluate(() => localStorage['plugins.off']), undefined); ok('switching a plugin on brings what it needs with it');
+  assert.deepEqual(await plugins(page), ALL, 'the coordinator\'s own (secrets, push) were only off for want of it and are back'); assert.equal(await page.evaluate(() => localStorage['plugins.off']), undefined); ok('switching a plugin on brings what it needs with it');
 
   // the slash bar, on and off, through the same page
   await page.click('#set-back'); await page.waitForSelector('.sess'); await page.click('.sess'); await page.waitForSelector('textarea'); await page.waitForTimeout(300);

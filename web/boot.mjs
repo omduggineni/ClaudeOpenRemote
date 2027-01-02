@@ -86,14 +86,14 @@ function createManager(staticDefs, { fetchWeb = null } = {}) {
       if (safe || !def(name)) return false;
       const off = readOff(), set = closure([name], (n) => def(n)?.deps || []);
       for (const n of set) off.delete(n); writeOff(off);
-      for (const d of defs) if (set.has(d.name) && effective(d, off)) await load(d);
+      for (const d of defs) if ((set.has(d.name) || coordState.has(d.name)) && effective(d, off) && !handles.has(d.name)) await load(d); // (and the coordinator's own that were only off for want of it)
       emit(); return true;
     },
     async disable(name) { // and whatever needs it
       const d0 = def(name); if (safe || !d0 || d0.locked) return false;
       const set = closure([name], dependents), off = readOff();
       if ([...set].some((n) => def(n).locked)) return false; // a locked plugin stands on it
-      for (const n of set) off.add(n); writeOff(off);
+      for (const n of set) if (!coordState.has(n)) off.add(n); writeOff(off); // (a plugin the coordinator owns is not kept in the local list: it is off here because what it stands on is)
       for (const d of [...defs].reverse()) if (set.has(d.name)) unload(d);
       emit(); return true;
     },
