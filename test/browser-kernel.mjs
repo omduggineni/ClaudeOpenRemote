@@ -20,12 +20,15 @@ async function open(query = '', { route, boots } = {}) {
   await page.goto(base + '/' + query); return { page, errors, ctx };
 }
 const home = async (page) => { await page.waitForSelector('.sess', { timeout: 15000 }); await page.click('.sess'); await page.waitForSelector('textarea'); await page.waitForTimeout(300); };
+const ALL = ['solid-ui', 'markdown', 'code-blocks', 'composer', 'options', 'voice', 'screen-setup', 'screen-home', 'screen-chat', 'builtin-commands', 'extensions', 'slash-bar', 'extensions-menu', 'attachments', 'chat-messages', 'settings'];
+const LOCKED = ['solid-ui', 'screen-setup', 'screen-home', 'screen-chat', 'builtin-commands', 'settings'], SAFE = ['markdown', 'composer', 'screen-setup', 'screen-home', 'screen-chat', 'builtin-commands'];
+const without = (...off) => ALL.filter((n) => !off.includes(n));
 const bar = (page) => page.$$eval('#slashbar button', (b) => b.map((x) => x.textContent));
 const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'));
 
 // 1. normal boot: every plugin loaded, no errors
 { const { page, errors, ctx } = await open(); await home(page);
-  assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'slash-bar', 'extensions-menu', 'attachments', 'chat-messages', 'settings']); assert.deepEqual(errors, []); ok('all plugins load in their scopes, no errors');
+  assert.deepEqual(await plugins(page), ALL); assert.deepEqual(errors, []); ok('all plugins load in their scopes, no errors');
   assert.equal(await page.evaluate(() => localStorage.bootTries), undefined); ok('the boot counter is cleared once the first screen is up');
 
   // 2. a plugin added at run time: a client command + it shows in the slash bar and runs
@@ -46,25 +49,25 @@ const plugins = (page) => page.evaluate(() => window.pinwheel.inject('plugins'))
 
 // 5. safe mode: only the essential plugin; the classic app still works, including client commands and the approval flow
 { const { page, errors, ctx } = await open('?safe=1'); await home(page);
-  assert.deepEqual(await plugins(page), ['builtin-commands']); assert.ok(await page.$('.safe-banner')); assert.ok(!(await page.$('#exts')));
+  assert.deepEqual(await plugins(page), SAFE); assert.ok(await page.$('.safe-banner')); assert.ok(!(await page.$('#exts')));
   await page.fill('textarea', '/'); await page.waitForTimeout(200); assert.deepEqual(await bar(page), []); ok('safe mode: only the essential plugin, no slash bar or 🧩, banner shown');
   await page.fill('textarea', '/model'); await page.click('#send'); await page.waitForFunction(() => /\/model/.test(document.querySelector('.msgs')?.innerText || '')); ok('safe mode: /model still works (essential plugin)');
   await page.fill('textarea', 'perm please'); await page.click('#send'); await page.waitForSelector('.perm .allow'); await page.click('.perm .allow');
   await page.waitForFunction(() => document.body.innerText.includes('listed')); ok('safe mode: a full chat with an approval works'); assert.deepEqual(errors, []); await ctx.close(); }
 
 // 6. three boots that never reached the first screen switch to safe mode by themselves
-{ const { page, ctx } = await open('', { boots: 3 }); await home(page); assert.deepEqual(await plugins(page), ['builtin-commands']); ok('3 failed boots in a row: safe mode automatically'); await ctx.close(); }
+{ const { page, ctx } = await open('', { boots: 3 }); await home(page); assert.deepEqual(await plugins(page), SAFE); ok('3 failed boots in a row: safe mode automatically'); await ctx.close(); }
 
 // 7. a plugin that fails to load is skipped; everything else works
 { const { page, errors, ctx } = await open('', { route: (p) => p.route('**/plugins/slash-bar.mjs', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: 'export default (ctx) => { throw new Error("broken on purpose"); };' })) });
-  await home(page); assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'extensions', 'extensions-menu', 'attachments', 'chat-messages', 'settings']);
+  await home(page); assert.deepEqual(await plugins(page), without('slash-bar'));
   assert.ok(errors.some((e) => /slash-bar failed to load/.test(e) || /broken on purpose/.test(e))); assert.ok(await page.$('#exts'));
   await page.fill('textarea', 'perm please'); await page.click('#send'); await page.waitForSelector('.perm .allow'); await page.click('.perm .allow'); await page.waitForFunction(() => document.body.innerText.includes('listed'));
   ok('a broken plugin is skipped and logged; the rest of the app works'); await ctx.close(); }
 
 // 8. Solid itself cannot load: the app still runs without the Solid plugins
 { const { page, ctx } = await open('', { route: (p) => p.route('**/vendor/solid.js', (r) => r.fulfill({ status: 404, body: 'no' })) });
-  await home(page); const got = await plugins(page); assert.ok(got.includes('builtin-commands') && !got.includes('solid-ui') && !got.includes('slash-bar'), got.join());
+  await home(page); const got = await plugins(page); assert.ok(got.includes('builtin-commands') && got.includes('screen-home') && !got.includes('solid-ui') && !got.includes('slash-bar'), got.join());
   await page.fill('textarea', '/model'); await page.click('#send'); await page.waitForFunction(() => /\/model/.test(document.querySelector('.msgs')?.innerText || '')); ok('without Solid the classic app and client commands still work'); await ctx.close(); }
 
 // 9. the shell itself is broken: a recovery screen, not a blank page
@@ -110,13 +113,13 @@ const flip = async (page, name) => { await (await sw(page, name)).click(); await
 { const { page, errors, ctx } = await open(); await page.waitForSelector('.sess');
   await page.click('#settings'); await page.waitForSelector('.settings');
   const rows = await page.$$eval('.prow', (r) => r.map((x) => x.dataset.plugin));
-  assert.deepEqual(rows, ['extensions', 'slash-bar', 'extensions-menu', 'attachments', 'chat-messages', 'solid-ui', 'builtin-commands', 'settings']); ok('the Settings page lists every plugin (the always-on ones last)');
+  assert.deepEqual(rows, [...ALL.filter((n) => !LOCKED.includes(n)), ...ALL.filter((n) => LOCKED.includes(n))]); ok('the Settings page lists every plugin (the always-on ones last)');
   for (const n of ['solid-ui', 'builtin-commands', 'settings']) assert.equal(await (await sw(page, n)).isDisabled(), true, n + ' is locked');
   for (const n of ['extensions', 'slash-bar', 'extensions-menu', 'chat-messages']) assert.equal(await state(page, n), true, n + ' on by default'); ok('locked plugins cannot be switched off, the others are on');
 
   // switching off the extensions plugin also switches off what needs it (the extensions menu), live and persisted
   await flip(page, 'extensions'); assert.equal(await state(page, 'extensions'), false); assert.equal(await state(page, 'extensions-menu'), false, 'the dependent goes with it');
-  assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'slash-bar', 'attachments', 'chat-messages', 'settings']);
+  assert.deepEqual(await plugins(page), without('extensions', 'extensions-menu'));
   assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage['plugins.off'])).sort(), ['extensions', 'extensions-menu']); ok('switching a plugin off also switches off its dependents, and it is saved');
   // switching the dependent back on brings its dependency with it
   await flip(page, 'extensions-menu'); assert.equal(await state(page, 'extensions'), true); assert.equal(await state(page, 'extensions-menu'), true);
@@ -157,8 +160,8 @@ const flip = async (page, name) => { await (await sw(page, name)).click(); await
 
 // 16. a saved choice applies at the next start, and safe mode ignores it (and has no Settings page: it loads nothing but the essentials)
 { const { page, ctx } = await open(); await page.waitForSelector('.sess'); await page.evaluate(() => { localStorage['plugins.off'] = '["extensions","chat-messages"]'; });
-  await page.reload(); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), ['solid-ui', 'builtin-commands', 'slash-bar', 'attachments', 'settings']); ok('a saved choice is applied at the next start (and dependents stay off)');
-  await page.goto(base + '/?safe=1'); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), ['builtin-commands']); assert.ok(!(await page.$('#settings')));
+  await page.reload(); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), without('extensions', 'extensions-menu', 'chat-messages')); ok('a saved choice is applied at the next start (and dependents stay off)');
+  await page.goto(base + '/?safe=1'); await page.waitForSelector('.sess'); assert.deepEqual(await plugins(page), SAFE); assert.ok(!(await page.$('#settings')));
   assert.equal(await page.evaluate(() => localStorage['plugins.off']), '["extensions","chat-messages"]', 'safe mode does not touch the saved choice'); ok('safe mode loads only the essentials and leaves the saved choice alone'); await ctx.close(); }
 
 // 13. the service worker's offline list only names files that exist, and covers every module the boot needs
