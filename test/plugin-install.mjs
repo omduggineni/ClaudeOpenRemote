@@ -189,6 +189,22 @@ test('remove stops it and deletes its files; a stopped device can still be manag
   srv.startDevice(); await srv.ready(); assert.equal((await userCall('hello')).status, 404, 'it was switched off while the device was down, so it stays off');
 });
 
+test('a plugin whose module never finishes loading does not keep the computer from coming up: it is given up on, said so, and the owner can switch it off', { timeout: 120000 }, async () => {
+  const STUCK = { 'plugin.json': JSON.stringify({ id: 'stuck', version: '1.0.0', api: 1, description: 'never finishes loading', device: 'device.mjs' }), 'device.mjs': 'await new Promise(() => {});\nexport default () => ({ name: "stuck" });\n' };
+  writeDir(STUCK, 'stuck'); const SHA_STUCK = hashOf(STUCK); await sleep(2300);   // (the coordinator re-reads its store folders every 2 s)
+  const SHORT = { CR_PLUGIN_LOAD_TIMEOUT_MS: '1500' };
+  await srv.stopDevice(); srv.startDevice(SHORT); await srv.ready(); ok(['remote', 'on']);
+  const i = ok(['install', 'stuck', '--sha256', SHA_STUCK, '--allow-unsigned', '--enable']); assert.match(i, /on, but it did not start/); assert.match(i, /did not finish starting/);
+  // restart the device with it switched on: the device still comes up, promptly, and the rest works
+  await srv.stopDevice(); const t0 = Date.now(); srv.startDevice(SHORT); await srv.ready();
+  assert.ok(Date.now() - t0 < 30000, `the device took ${Date.now() - t0} ms to come up`);
+  assert.match(ok(['status']), /stuck\s+1\.0\.0\s+ON but FAILED\s+sha256 [0-9a-f]{12}…\s+unsigned\s+error: it did not finish starting/);
+  assert.equal((await userCall('info')).status, 200, 'the device answers');
+  const t1 = Date.now(); assert.match(ok(['disable', 'stuck']), /stuck is off/); assert.ok(Date.now() - t1 < 10000, 'switching it off is not queued behind the stuck load');
+  assert.match(ok(['remove', 'stuck']), /Removed stuck/);
+  await srv.stopDevice(); srv.startDevice(); await srv.ready();   // (back to the normal settings for the tests after this one)
+});
+
 // A terminal for the CLI: python's pty module runs it with a real tty and types one answer each time a "[y/N]" prompt appears.
 const PTY = `import os, pty, sys, select
 cmd, answers = sys.argv[1:], os.environ.get('ANSWERS', '').split('|')

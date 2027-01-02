@@ -17,7 +17,7 @@ const wireOf = (f, key) => { const w = { files: Object.fromEntries(Object.entrie
 const shaOf = (f) => B.decodeBundle(wireOf(f)).hash;
 
 // a fake store + loader + manager in a fresh folder
-function world({ loaderFails = new Set(), role = 'device' } = {}) {
+function world({ loaderFails = new Set(), role = 'device', loader: customLoader = null, loadTimeoutMs = 0 } = {}) {
   const dir = path.join(ROOT, `w${++n}`), store = new Map(), calls = { fetch: 0, list: 0 }, loads = [], disposed = [], logs = [];
   let down = false;
   const source = {
@@ -28,8 +28,8 @@ function world({ loaderFails = new Set(), role = 'device' } = {}) {
     async fetch(sha) { calls.fetch++; if (down) throw Object.assign(new Error('coordinator not connected'), { status: 503 }); const w = store.get(sha); if (!w) throw Object.assign(new Error('no such package'), { status: 404 }); return w; },
     async publish() { return { ok: true }; }, async unpublish() { return { ok: true }; },
   };
-  const loader = { async load(x) { if (loaderFails.has(x.id)) throw new Error('boom from the plugin'); loads.push(x); return { dispose: () => disposed.push(x.id) }; } };
-  const mk = () => createPluginManager({ dir, role, source, loader, builtins: { all: ['secrets', 'push'], loaded: () => ['secrets', 'push'] }, log: (m) => logs.push(m), isStarted: () => true });
+  const loader = customLoader || { async load(x) { if (loaderFails.has(x.id)) throw new Error('boom from the plugin'); loads.push(x); return { dispose: () => disposed.push(x.id) }; } };
+  const mk = () => createPluginManager({ dir, role, source, loader, builtins: { all: ['secrets', 'push'], loaded: () => ['secrets', 'push'] }, log: (m) => logs.push(m), isStarted: () => true, ...(loadTimeoutMs ? { loadTimeoutMs } : {}) });
   const w = { dir, store, calls, loads, disposed, logs, fails: loaderFails, down: (v) => { down = v; }, mk, m: mk() };
   w.add = (f, key) => { const wire = wireOf(f, key); store.set(B.decodeBundle(wire).hash, wire); return B.decodeBundle(wire).hash; };
   return w;
@@ -192,4 +192,24 @@ test('concurrent control requests are applied one at a time', async () => {
   await Promise.all(shas.map((s) => w.m.install({ sha256: s, ack: { untrusted: true }, enable: true })));
   assert.deepEqual((await w.m.status()).plugins.map((p) => [p.id, p.loaded]), [['a', true], ['b', true], ['c', true], ['d', true]]);
   assert.equal(Object.keys(PS.readState(w.dir).installed).length, 4);
+});
+
+test('a plugin that never finishes loading is given up on: start-up completes, the others run, commands still work, and a late finish is thrown away', { timeout: 20000 }, async () => {
+  const thrownAway = []; let releaseTardy;
+  const loader = { async load(x) {
+    if (x.id === 'stuck') return new Promise(() => {});   // (a top-level await that never answers)
+    if (x.id === 'tardy') return new Promise((resolve) => { releaseTardy = () => resolve({ dispose: () => thrownAway.push('tardy') }); });
+    return { dispose: () => thrownAway.push(x.id) };
+  } };
+  const w = world({ loader, loadTimeoutMs: 150 }); await w.m.remote({ on: true });
+  for (const id of ['stuck', 'tardy', 'fine']) await w.m.install({ sha256: w.add(pkg(id, '1.0.0')), ack: { untrusted: true }, enable: true });   // (each gives up after 150 ms)
+  const m2 = w.mk(), t0 = Date.now(); await m2.startup(); const took = Date.now() - t0;   // a restart with all three switched on
+  assert.ok(took < 3000, `start-up took ${took} ms`);
+  const by = Object.fromEntries((await m2.status()).plugins.map((p) => [p.id, p]));
+  assert.equal(by.fine.loaded, true); assert.equal(by.stuck.loaded, false); assert.match(by.stuck.error, /did not finish starting within 150 ms/); assert.match(by.tardy.error, /did not finish starting/);
+  const t1 = Date.now(); await m2.disable({ id: 'stuck' }); assert.ok(Date.now() - t1 < 1000, 'switching it off is not queued behind the stuck load');
+  assert.equal((await m2.status()).plugins.find((p) => p.id === 'stuck').enabled, false);
+  releaseTardy(); await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(thrownAway.filter((x) => x === 'tardy'), ['tardy'], 'what a late finisher produced was disposed, not left running');
+  assert.equal((await m2.status()).plugins.find((p) => p.id === 'tardy').loaded, false);
 });

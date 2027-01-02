@@ -273,3 +273,14 @@ test('B3 the page works when the device process is not running: local things wor
   assert.equal((await call('status')).status, 200, 'the page is still alive after a failed call');
   await call('_quit'); await Promise.race([cli.exited, new Promise((_, rej) => setTimeout(() => rej(new Error('no exit')), 8000))]);
 });
+
+test('B4 --port chooses the port (so an ssh forward with the same port number works); a bad port is refused', async () => {
+  const free = await new Promise((resolve) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+  const offline = ['--socket', path.join(W, 'nobody-here.sock'), '--dir', path.join(W, 'offline2')];
+  const cli = startCli(['--no-open', '--port', String(free), ...offline]); const m = await until(() => cli.out.text.match(/http:\/\/127\.0\.0\.1:(\d+)\/\?t=([0-9a-f]{64})/));
+  assert.equal(Number(m[1]), free);
+  const r = await get(free, { path: `/?t=${m[2]}` }); assert.equal(r.status, 302);
+  assert.equal((await get(free, { method: 'POST', path: '/api/status', body: '{}', headers: API(cookieFrom(r), { Origin: `http://127.0.0.1:${free}` }) })).status, 200, 'Host 127.0.0.1:<that port> is the one it accepts');
+  await get(free, { method: 'POST', path: '/api/_quit', body: '{}', headers: API(cookieFrom(r), { Origin: `http://127.0.0.1:${free}` }) }); await cli.exited;
+  for (const bad of ['abc', '70000', '-1']) { const b = startCli(['--no-open', '--port', bad, ...offline]); await b.exited; assert.notEqual(b.out.code, 0, bad); assert.match(b.out.text, /--port must be a port number/, bad); }
+});

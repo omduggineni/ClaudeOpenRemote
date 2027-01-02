@@ -27,7 +27,8 @@ export const fail = (status, message) => Object.assign(new Error(message), { sta
 export const REMOTE_OFF = 'remote plugins are off on this machine. Turn them on here (it is the owner\'s switch, not the coordinator\'s): node bridge/plugins-cli.mjs remote on';
 const CALL_TIMEOUT_MS = 60000;
 
-export function createPluginManager({ dir, role = 'device', source = null, loader = null, builtins = { all: [], loaded: () => [] }, isStarted = () => true, log = (m) => console.log(m) } = {}) {
+export function createPluginManager({ dir, role = 'device', source = null, loader = null, builtins = { all: [], loaded: () => [] }, isStarted = () => true, log = (m) => console.log(m),
+  loadTimeoutMs = Number(process.env.CR_PLUGIN_LOAD_TIMEOUT_MS) || 15000 } = {}) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const cacheDir = path.join(dir, 'cache'), dataRoot = path.join(dir, 'data');
   let state = PS.readState(dir, log);
@@ -62,6 +63,15 @@ export function createPluginManager({ dir, role = 'device', source = null, loade
     live.delete(id);
     try { cur.handle?.dispose?.(); log(`plugins: stopped ${id}`); } catch (x) { log(`plugins: ${id} did not stop cleanly: ${x.message}`); }
   }
+  // A module that never finishes loading (a top-level await on something that never answers) must not hold the process up: start-up waits for it, and so
+  // does every later install / enable / disable (they queue behind it), which would leave the owner unable to switch it off. So give up after a while,
+  // say why, and throw away whatever it produces if it does finish later.
+  function startWithin(attempt) {
+    let timer, gaveUp = false;
+    const late = Promise.resolve(attempt).then((h) => { if (gaveUp) { try { h?.dispose?.(); } catch {} } return h; });
+    const limit = new Promise((_, reject) => { timer = setTimeout(() => { gaveUp = true; reject(new Error(`it did not finish starting within ${loadTimeoutMs >= 1000 ? `${Math.round(loadTimeoutMs / 1000)} s` : `${loadTimeoutMs} ms`}`)); }, loadTimeoutMs); });
+    return Promise.race([late, limit]).finally(() => clearTimeout(timer));
+  }
   async function loadOne(id) {
     const e = state.installed[id], cur = live.get(id);
     if (cur && cur.sha256 === e.sha256) return;
@@ -71,7 +81,7 @@ export function createPluginManager({ dir, role = 'device', source = null, loade
       if (d.manifest.id !== id || d.manifest.version !== e.version) throw new Error('the package does not match its entry');
       if (!d.manifest.parts[role]) throw new Error(`this package has no ${role} part`);
       const dataDir = path.join(dataRoot, id); fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-      const handle = await loader.load({ id, manifest: d.manifest, dir: where, config: e.config, dataDir, late: isStarted() });
+      const handle = await startWithin(loader.load({ id, manifest: d.manifest, dir: where, config: e.config, dataDir, late: isStarted() }));
       live.set(id, { sha256: e.sha256, handle }); errors.delete(id); log(`plugins: started ${id} ${e.version}`);
     } catch (x) { errors.set(id, x.message); log(`plugins: ${id} did not start: ${x.message}`); }
   }

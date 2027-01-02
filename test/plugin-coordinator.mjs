@@ -93,3 +93,16 @@ test('users and devices cannot manage coordinator plugins: the manager has no op
   assert.equal(fs.readFileSync(path.join(DATA, 'plugins', 'state.json'), 'utf8'), before);
   await ok(['remove', 'cohello']); assert.equal(await hi(), null); assert.equal(fs.existsSync(path.join(DATA, 'plugins', 'cache', SHA)), false);
 });
+
+test('with no --data-dir the CLI looks where the running coordinator keeps its socket, and says which files it touches when none runs', async () => {
+  // coordinator-main.mjs keeps its data in bridge/data unless CR_DATA_DIR says otherwise (server.mjs: <home>/.claude-remote/coordinator): a bare default could aim at files nobody reads
+  const BRIDGE_DATA = path.join(BRIDGE, 'data'); assert.equal(fs.existsSync(BRIDGE_DATA), false, 'the test expects bridge/data to be absent (it is git-ignored)');
+  const run = (args) => new Promise((res) => execFile(process.execPath, [CLI, '--coordinator', ...args], { timeout: 60000, env: { ...process.env, CR_HOME: WORK, CR_DATA_DIR: '' } }, (err, so, se) => res({ code: err ? 1 : 0, out: so + se })));
+  const h2 = await createPluginHost({ dataDir: BRIDGE_DATA, names: ['store'], admin: true, log: () => {} }); await h2.start();
+  try {
+    const r = await run(['status']); assert.equal(r.code, 0, r.out); assert.match(r.out, /The coordinator: remote plugins/); assert.doesNotMatch(r.out, /not running/, 'it reached the running coordinator');
+    await h2.close();
+    const r2 = await run(['status']); assert.match(r2.out, /not running: nothing at \S*bridge\/data\/plugins\.sock\. This only changes the files in \S*bridge\/data\/plugins,/, 'its state folder is still there, so that is the one it names');
+  } finally { await h2.close(); fs.rmSync(BRIDGE_DATA, { recursive: true, force: true }); }
+  const r3 = await run(['status']); assert.match(r3.out, new RegExp(`nothing at ${path.join(WORK, '.claude-remote', 'coordinator', 'plugins.sock').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), 'with nothing anywhere: the standalone server\'s default');
+});

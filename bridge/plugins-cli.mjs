@@ -43,7 +43,12 @@ const opt = (name) => { const i = argv.indexOf(name); if (i < 0) return null; co
 const die = (m, code = 1) => { console.error(m); process.exit(code); };
 
 const coordinator = flag('--coordinator');
-const dataDir = opt('--data-dir') || process.env.CR_DATA_DIR || path.join(process.env.CR_HOME || os.homedir(), '.claude-remote', 'coordinator');
+// The coordinator's data dir: what it was told (--data-dir, CR_DATA_DIR), else the place that actually holds its control socket or plugin state. The
+// two entry points default differently (server.mjs: <home>/.claude-remote/coordinator; coordinator-main.mjs: bridge/data), so a bare default could
+// point at files the running coordinator never reads.
+const HOME_COORD = path.join(process.env.CR_HOME || os.homedir(), '.claude-remote', 'coordinator'), BRIDGE_DATA = path.join(path.dirname(new URL(import.meta.url).pathname), 'data');
+const guessData = () => [HOME_COORD, BRIDGE_DATA].find((d) => fs.existsSync(path.join(d, 'plugins.sock'))) || [HOME_COORD, BRIDGE_DATA].find((d) => fs.existsSync(path.join(d, 'plugins'))) || HOME_COORD;
+const dataDir = opt('--data-dir') || process.env.CR_DATA_DIR || (coordinator ? guessData() : HOME_COORD);
 const SOCK = opt('--socket') || (coordinator ? path.join(dataDir, 'plugins.sock') : PS.deviceSock());
 const DIR = opt('--dir') || (coordinator ? path.join(dataDir, 'plugins') : PS.deviceDir());
 const ROLE = coordinator ? 'coordinator' : 'device';
@@ -63,7 +68,7 @@ async function call(op, params = {}) {
     if (e.code !== 'ENOENT' && e.code !== 'ECONNREFUSED') throw e;
     if (!LOCAL.has(op)) throw Object.assign(new Error(`The ${ROLE} process is not running (nothing at ${SOCK}), and "${op}" needs it (it talks to the store through its connection). Start it and try again.`), { status: 503 });
     direct ||= createPluginManager({ dir: DIR, role: ROLE, source: null, loader: null, builtins: { all: BUILTIN_IDS, loaded: () => [] }, log: () => {} });
-    if (!call.noted) { call.noted = true; console.error(`(the ${ROLE} process is not running: this only changes the files, and applies when it starts)`); }
+    if (!call.noted) { call.noted = true; console.error(`(the ${ROLE} process is not running: nothing at ${SOCK}. This only changes the files in ${DIR}, and applies when it starts)`); }
     return controlHandlers(direct)[op](params);
   }
 }
