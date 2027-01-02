@@ -29,8 +29,8 @@ export default function attachments(ctx) {
   const redraw = () => { const { S, renderChat } = host.app; if (S.chat && document.getElementById('msgs')) renderChat(true); };
 
   // ---- agent -> you
-  // "device\0cwd\0path" -> info | 'loading' | { failed: time }; the same path is a different file on another computer
-  const ATT = new Map(), key = (dev, cwd, p) => (dev || '') + '\0' + cwd + '\0' + p;
+  // "device/cwd/path" (each part URL-encoded) -> info | 'loading' | { failed: time }; the same path is a different file on another computer
+  const ATT = new Map(), key = (dev, cwd, p) => [dev || '', cwd, p].map(encodeURIComponent).join('/'); // (it goes through an HTML attribute: no NUL characters)
   function card(_, p, cap) {
     p = p.trim(); cap = (cap || '').trim();
     const c = host.state().chat, k = key(c?.dev, c?.cwd || '', p), i = ATT.get(k), label = esc(cap || (i && i.name) || base(p)), data = `data-p="${esc(p)}"`;
